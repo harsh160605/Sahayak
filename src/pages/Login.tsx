@@ -125,6 +125,7 @@ export const Login: React.FC = () => {
     } else if (mode === 'join_org') {
       // Register Professor or Student joining an existing institute
       const targetDept = matchedDivision?.departmentName || (matchedDepartment ? matchedDepartment.name : department.trim());
+      const targetDeptId = matchedDivision?.departmentId || matchedDepartment?.id;
       const targetYear = matchedDivision?.yearOfStudy || yearOfStudy;
       const targetDiv = matchedDivision?.name || divisionName;
       const targetDivId = matchedDivision?.id;
@@ -135,6 +136,7 @@ export const Login: React.FC = () => {
         email: email.trim(),
         role,
         department: targetDept,
+        ...(targetDeptId ? { departmentId: targetDeptId } : {}),
         ...(role === 'student' 
           ? { 
               studentId: (rollNo || studentId).trim().toUpperCase(), 

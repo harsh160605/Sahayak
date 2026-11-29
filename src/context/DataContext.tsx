@@ -536,6 +536,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const finalResult = [...merged, ...localOnly];
           // Prevent state mutation loops if identical
           if (JSON.stringify(prev) === JSON.stringify(finalResult)) return prev;
+          try {
+            localStorage.setItem('smartattend_device_requests', JSON.stringify(finalResult));
+          } catch {}
           return finalResult;
         });
       }
@@ -2592,32 +2595,52 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, message: 'You already have a device change request pending approval from your Department Teacher.' };
     }
 
+    // 1. Resolve full student profile from directory if available
+    const studentProfile = organizationUsers.find(u => u.uid === currentUser.uid) || currentUser;
+
+    // 2. Resolve division and department details
+    const targetDivisionId = studentProfile.divisionId || currentUser.divisionId;
+    const matchedDivision = divisions.find(d => 
+      (targetDivisionId && d.id === targetDivisionId) || 
+      (studentProfile.divisionName && d.name.toLowerCase() === studentProfile.divisionName.toLowerCase())
+    );
+
+    const resolvedDeptName = studentProfile.department || currentUser.department || matchedDivision?.departmentName || 'Computer Engineering';
+    const resolvedDeptId = studentProfile.departmentId || currentUser.departmentId || matchedDivision?.departmentId;
+    const resolvedDivId = targetDivisionId || matchedDivision?.id;
+    const resolvedDivName = studentProfile.divisionName || currentUser.divisionName || matchedDivision?.name;
+    const resolvedRollNo = studentProfile.studentId || studentProfile.rollNo || currentUser.studentId || currentUser.rollNo || 'N/A';
+    const resolvedOldDeviceId = studentProfile.boundDeviceId || currentUser.boundDeviceId;
+    const resolvedOldDeviceName = studentProfile.boundDeviceName || currentUser.boundDeviceName;
+
     const reqId = `dreq_${Date.now()}`;
     const newReq: DeviceChangeRequest = {
       id: reqId,
-      organizationId: currentUser.organizationId || 'org_apex_tech',
-      organizationCode: currentUser.organizationCode || 'APEX101',
+      organizationId: studentProfile.organizationId || currentUser.organizationId || 'org_apex_tech',
+      organizationCode: studentProfile.organizationCode || currentUser.organizationCode || 'APEX101',
       studentUid: currentUser.uid,
-      studentName: currentUser.fullName,
-      studentRollNo: currentUser.studentId || currentUser.rollNo || 'N/A',
-      studentEmail: currentUser.email,
-      department: currentUser.department || 'General',
-      departmentId: currentUser.departmentId,
-      divisionId: currentUser.divisionId,
-      divisionName: currentUser.divisionName,
-      yearOfStudy: currentUser.yearOfStudy,
-      oldDeviceId: currentUser.boundDeviceId,
-      oldDeviceName: currentUser.boundDeviceName,
+      studentName: studentProfile.fullName || currentUser.fullName,
+      studentRollNo: resolvedRollNo,
+      studentEmail: studentProfile.email || currentUser.email,
+      department: resolvedDeptName,
+      ...(resolvedDeptId ? { departmentId: resolvedDeptId } : {}),
+      ...(resolvedDivId ? { divisionId: resolvedDivId } : {}),
+      ...(resolvedDivName ? { divisionName: resolvedDivName } : {}),
+      ...(studentProfile.yearOfStudy || currentUser.yearOfStudy ? { yearOfStudy: studentProfile.yearOfStudy || currentUser.yearOfStudy } : {}),
+      ...(resolvedOldDeviceId ? { oldDeviceId: resolvedOldDeviceId } : {}),
+      ...(resolvedOldDeviceName ? { oldDeviceName: resolvedOldDeviceName } : {}),
       newDeviceId: newDevice.deviceId,
       newDeviceName: newDevice.deviceName,
-      newDevicePlatform: newDevice.platform,
+      ...(newDevice.platform ? { newDevicePlatform: newDevice.platform } : {}),
       reason,
       status: 'pending',
       requestedAt: new Date().toISOString()
     };
 
+    const cleanReq = stripUndefined(newReq);
+
     setDeviceChangeRequests(prev => {
-      const next = [newReq, ...prev.filter(r => r.id !== reqId)];
+      const next = [cleanReq, ...prev.filter(r => r.id !== reqId)];
       try {
         localStorage.setItem('smartattend_device_requests', JSON.stringify(next));
       } catch {}
@@ -2632,7 +2655,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (isLiveFirebaseConfigured) {
       try {
-        await setDoc(doc(db, 'deviceChangeRequests', reqId), newReq);
+        await setDoc(doc(db, 'deviceChangeRequests', reqId), cleanReq);
         await updateDoc(doc(db, 'users', currentUser.uid), { deviceStatus: 'change_pending' });
       } catch (err) {
         console.warn('Firestore deviceChangeRequest error:', err);
@@ -2819,6 +2842,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     scopedDivisionIds.has(a.divisionId) ||
     scopedCourseIds.has(a.courseId)
   );
+  const scopedDeviceRequests = deviceChangeRequests.filter(r => 
+    isOrgMatch(r.organizationId, r.organizationCode) || !r.organizationId
+  );
 
   return (
     <DataContext.Provider
@@ -2883,7 +2909,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         bulkAddStudentsToDivision,
         bulkAddFacultyToDepartment,
         completeInstituteOnboarding,
-        deviceChangeRequests,
+        deviceChangeRequests: scopedDeviceRequests,
         requestDeviceChange,
         approveDeviceChange,
         rejectDeviceChange,

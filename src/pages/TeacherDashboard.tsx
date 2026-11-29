@@ -47,6 +47,7 @@ export const TeacherDashboard: React.FC = () => {
     subjectAllocations,
     departments,
     deviceChangeRequests,
+    organizationUsers,
     approveDeviceChange,
     rejectDeviceChange,
     resetStudentDevice,
@@ -136,31 +137,91 @@ export const TeacherDashboard: React.FC = () => {
   const [deviceActionNotice, setDeviceActionNotice] = useState<string | null>(null);
   const [approvingReqIds, setApprovingReqIds] = useState<Set<string>>(new Set());
 
-  // Scoped to this department teacher's department or enrolled students
-  const myEnrolledStudentUids = new Set(
-    enrollments.filter(e => myCourseIds.includes(e.courseId)).map(e => e.studentUid)
-  );
+  // Division and enrollment scoping for device approvals
+  const myClassTeacherDivIds = useMemo(() => new Set(myClassTeacherDivisions.map(d => d.id)), [myClassTeacherDivisions]);
+  const myAllocatedDivIds = useMemo(() => new Set(myAllocations.map(a => a.divisionId).filter(Boolean)), [myAllocations]);
+  const myTaughtCourseIds = useMemo(() => new Set(myCourses.map(c => c.id)), [myCourses]);
 
-  const deptDeviceRequests = deviceChangeRequests.filter(r => {
-    // 1. If teacher has no department configured, review all
-    if (!currentUser?.department) return true;
+  const myEnrolledStudentUids = useMemo(() => new Set(
+    enrollments.filter(e => myTaughtCourseIds.has(e.courseId)).map(e => e.studentUid)
+  ), [enrollments, myTaughtCourseIds]);
 
-    // 2. Direct department ID match
-    if (r.departmentId && currentUser.departmentId && r.departmentId === currentUser.departmentId) return true;
+  const myDivisionStudentUids = useMemo(() => {
+    return new Set(
+      (organizationUsers || [])
+        .filter(u => u.role === 'student' && (
+          (u.divisionId && (myClassTeacherDivIds.has(u.divisionId) || myAllocatedDivIds.has(u.divisionId))) ||
+          (currentUser?.divisionId && u.divisionId === currentUser.divisionId)
+        ))
+        .map(u => u.uid)
+    );
+  }, [organizationUsers, myClassTeacherDivIds, myAllocatedDivIds, currentUser?.divisionId]);
 
-    // 3. Department name fuzzy / case-insensitive match
-    const tDept = (currentUser.department || '').toLowerCase().trim();
-    const sDept = (r.department || '').toLowerCase().trim();
-    if (sDept && (tDept.includes(sDept) || sDept.includes(tDept))) return true;
+  // Robust, comprehensive filter for department teacher device change approvals
+  const deptDeviceRequests = useMemo(() => {
+    return deviceChangeRequests.filter(r => {
+      // 1. Institutional Admins have global authority to review and approve all device requests
+      if (currentUser?.role === 'admin') return true;
 
-    // 4. Student is enrolled in one of this teacher's active courses
-    if (myEnrolledStudentUids.has(r.studentUid)) return true;
+      // 2. Department HOD has authority over all department requests
+      if (currentUser?.isHOD && !currentUser?.department) return true;
 
-    // 5. Fallback for unassigned/general department requests
-    if (!r.department || r.department === 'General') return true;
+      // 3. Class Teacher Authority: If this teacher is the appointed Class Teacher for the student's division
+      if (r.divisionId && myClassTeacherDivIds.has(r.divisionId)) return true;
+      if (r.divisionName && myClassTeacherDivisions.some(d => d.name.toLowerCase() === r.divisionName!.toLowerCase())) return true;
 
-    return false;
-  });
+      // 4. Subject Faculty: If teacher is allocated subjects in the student's division
+      if (r.divisionId && myAllocatedDivIds.has(r.divisionId)) return true;
+
+      // 5. Course Enrollment: If student is enrolled in one of this faculty's courses
+      if (myEnrolledStudentUids.has(r.studentUid)) return true;
+
+      // 6. Roster / Directory Division Match
+      if (myDivisionStudentUids.has(r.studentUid)) return true;
+
+      // 7. Teacher has no department configured -> review all
+      if (!currentUser?.department) return true;
+
+      // 8. Direct department ID match
+      if (r.departmentId && currentUser.departmentId && r.departmentId === currentUser.departmentId) return true;
+
+      // 9. Department name robust match (normalize and check keyword overlap or containment)
+      const tDept = (currentUser.department || '').toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
+      const sDept = (r.department || '').toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
+      
+      if (sDept && (tDept.includes(sDept) || sDept.includes(tDept))) return true;
+
+      // Check key engineering branch keywords (e.g. computer, information, mechanical, civil, electrical, ai, electronics)
+      const branchKeywords = ['computer', 'information', 'mechanical', 'civil', 'electrical', 'electronics', 'chemical', 'aids', 'data'];
+      const tKeywords = branchKeywords.filter(k => tDept.includes(k));
+      const sKeywords = branchKeywords.filter(k => sDept.includes(k));
+      if (tKeywords.length > 0 && sKeywords.length > 0 && tKeywords.some(k => sKeywords.includes(k))) return true;
+
+      // 10. Fallback for unassigned/general department requests
+      if (!r.department || r.department === 'General' || r.department === 'Engineering') return true;
+
+      // 11. Division belongs to teacher's department in divisions master list
+      if (r.divisionId) {
+        const div = divisions.find(d => d.id === r.divisionId);
+        if (div && currentUser.departmentId && div.departmentId === currentUser.departmentId) return true;
+        if (div && div.departmentName) {
+          const divDept = div.departmentName.toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
+          if (divDept.includes(tDept) || tDept.includes(divDept)) return true;
+        }
+      }
+
+      return false;
+    });
+  }, [
+    deviceChangeRequests,
+    currentUser,
+    myClassTeacherDivIds,
+    myClassTeacherDivisions,
+    myAllocatedDivIds,
+    myEnrolledStudentUids,
+    myDivisionStudentUids,
+    divisions
+  ]);
   const pendingDeviceRequests = deptDeviceRequests.filter(r => r.status === 'pending');
 
   const handleApproveDevice = async (reqId: string, studentName: string) => {
