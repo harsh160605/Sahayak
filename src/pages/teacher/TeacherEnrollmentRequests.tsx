@@ -6,11 +6,20 @@ import { formatDate, formatTime } from '../../lib/utils';
 
 export const TeacherEnrollmentRequests: React.FC = () => {
   const { currentUser } = useAuth();
-  const { requests, approveRequest, rejectRequest } = useData();
+  const { courses, requests, approveRequest, rejectRequest, subjectAllocations } = useData();
 
   const [activeTab, setActiveTab] = useState<'pending' | 'reviewed'>('pending');
 
-  const myRequests = requests.filter(r => r.teacherId === currentUser?.uid);
+  const allocatedCourseIds = new Set(
+    (subjectAllocations || [])
+      .filter(a => a.teacherId === currentUser?.uid || (currentUser?.email && a.teacherEmail === currentUser.email))
+      .map(a => a.courseId)
+  );
+  const myCourseIds = courses
+    .filter(c => c.teacherId === currentUser?.uid || (currentUser?.fullName && c.teacherName === currentUser.fullName) || allocatedCourseIds.has(c.id))
+    .map(c => c.id);
+
+  const myRequests = requests.filter(r => r.teacherId === currentUser?.uid || myCourseIds.includes(r.courseId));
   const pendingRequests = myRequests.filter(r => r.status === 'pending');
   const reviewedRequests = myRequests.filter(r => r.status !== 'pending');
 
@@ -87,20 +96,20 @@ export const TeacherEnrollmentRequests: React.FC = () => {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
                   <button
                     onClick={() => rejectRequest(req.id, 'Declined by instructor')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-4 py-2 min-h-[44px] rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
                   >
                     <X className="h-3.5 w-3.5" />
                     <span>Reject</span>
                   </button>
                   <button
                     onClick={() => approveRequest(req.id)}
-                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-md text-xs font-semibold text-white bg-primary hover:bg-primary-hover shadow-subtle transition-all active:scale-95"
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 px-4 py-2 min-h-[44px] rounded-lg text-xs font-semibold text-white bg-primary hover:bg-primary-hover shadow-subtle transition-all active:scale-95"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>Approve Enrollment</span>
+                    <span>Approve</span>
                   </button>
                 </div>
               </div>
@@ -108,8 +117,8 @@ export const TeacherEnrollmentRequests: React.FC = () => {
           )}
         </div>
       ) : (
-        <div className="bg-surface rounded-lg border border-warm-300 overflow-hidden shadow-subtle">
-          <table className="w-full text-left text-xs">
+        <div className="bg-surface rounded-lg border border-warm-300 overflow-x-auto touch-scroll shadow-subtle">
+          <table className="w-full text-left text-xs min-w-[560px]">
             <thead className="bg-warm-100 border-b border-warm-300 text-navy-600 font-mono uppercase text-[10px]">
               <tr>
                 <th className="p-3">Student Name</th>
