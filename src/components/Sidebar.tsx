@@ -15,7 +15,9 @@ import {
   Calendar,
   Layers,
   ShieldCheck,
-  Building
+  Building,
+  Sparkles,
+  FileText
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { cn } from '../lib/utils';
@@ -35,7 +37,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ onClose }) => {
   const { currentUser, logout, switchUserRole } = useAuth();
-  const { requests } = useData();
+  const { requests, agentActionQueue, leaveOdRequests, organizationUsers } = useData();
 
   if (!currentUser) return null;
 
@@ -43,6 +45,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ onClose }) => {
   const isDeptAdmin = currentUser.role === 'dept_admin' || Boolean(currentUser.isHOD);
   const isTeacher = currentUser.role === 'teacher';
   const pendingRequestsCount = requests.filter(r => r.teacherId === currentUser.uid && r.status === 'pending').length;
+  const myGfmStudentUids = new Set(
+    organizationUsers
+      .filter(u => u.role === 'student' && u.gfmTeacherId === currentUser.uid)
+      .map(u => u.uid)
+  );
+  const pendingGfmItemsCount =
+    agentActionQueue.filter(
+      a => a.status === 'pending_approval' && (a.gfmTeacherId === currentUser.uid || myGfmStudentUids.has(a.targetStudentUid))
+    ).length +
+    leaveOdRequests.filter(l => l.status === 'pending' && myGfmStudentUids.has(l.studentUid)).length;
 
   const adminNavItems: NavItem[] = [
     { label: 'Principal Console', to: '/admin', icon: LayoutDashboard },
@@ -55,9 +67,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ onClose }) => {
     { label: 'HOD Console', to: '/dept-admin', icon: LayoutDashboard },
     { label: 'Classes & Divisions', to: '/dept-admin', icon: Layers },
     { label: 'Subject Allocations', to: '/dept-admin', icon: ShieldCheck },
-    { label: 'Department Timetable', to: '/teacher/timetable', icon: Calendar },
+    { label: 'Intelligent Timetable', to: '/teacher/timetable', icon: Calendar },
     { label: 'Manage Students', to: '/teacher/students', icon: Users },
     { label: 'Take Attendance', to: '/teacher/take-attendance', icon: QrCode },
+    {
+      label: 'GFM Mentor Hub',
+      to: '/teacher/gfm',
+      icon: Sparkles,
+      badge: pendingGfmItemsCount > 0 ? pendingGfmItemsCount : undefined
+    },
     { label: 'Attendance Reports', to: '/teacher/reports', icon: BarChart3 },
     { 
       label: 'Enrollment Requests', 
@@ -71,6 +89,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ onClose }) => {
 
   const teacherNavItems: NavItem[] = [
     { label: 'Faculty Dashboard', to: '/teacher', icon: LayoutDashboard },
+    {
+      label: 'GFM Mentor Hub',
+      to: '/teacher/gfm',
+      icon: Sparkles,
+      badge: pendingGfmItemsCount > 0 ? pendingGfmItemsCount : undefined
+    },
     { label: 'My Courses', to: '/teacher/courses', icon: BookOpen },
     { label: 'Class Timetable', to: '/teacher/timetable', icon: Calendar },
     { label: 'Manage Students', to: '/teacher/students', icon: Users },
@@ -93,6 +117,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ onClose }) => {
     { label: 'My Courses', to: '/student/courses', icon: BookOpen },
     { label: 'Scan QR Attendance', to: '/student/scan', icon: QrCode, highlight: true },
     { label: 'Attendance History', to: '/student/history', icon: History },
+    { label: 'Leave & OD / GFM', to: '/student/leave-od', icon: FileText },
     { label: 'Join a Course', to: '/student/join', icon: GraduationCap },
     { label: 'Institute Directory', to: '/institute-directory', icon: Users },
     { label: 'Profile', to: '/profile', icon: User },

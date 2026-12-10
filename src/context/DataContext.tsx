@@ -17,8 +17,23 @@ import {
   LectureConductStatus,
   LectureSessionCategory,
   DeviceChangeRequest,
-  UserRole
+  UserRole,
+  LeaveOdRequest,
+  GfmCounselingLog,
+  AgentActionItem,
+  AgentActionDraftPayload,
+  GfmOutreachDispatch
 } from '../types';
+import {
+  evaluateLeaveOdRequest,
+  generateMorningGfmDigest,
+  GfmMorningDigest
+} from '../lib/gfmAgentTools';
+import {
+  runSahayakAgentPrompt,
+  SahayakAgentResponse
+} from '../lib/gfmAgentOrchestrator';
+import { sendGfmOutreachDispatch } from '../lib/gfmOutreachService';
 import { 
   INITIAL_COURSES, 
   INITIAL_ENROLLMENTS, 
@@ -43,6 +58,9 @@ import {
 } from 'firebase/firestore';
 import { db, isLiveFirebaseConfigured } from '../config/firebase';
 import { calculateDistanceMeters, stripUndefined } from '../lib/utils';
+import { buildDepartmentJoinCodes, buildDivisionJoinCode, generateInstituteUserId } from '../lib/joinCodes';
+import { buildCompEngineeringSeedPayload } from '../lib/compDemoSeed';
+import { DEFAULT_COLLEGE_TIME_SLOTS, timetableApi } from '../lib/timetableApi';
 import { useAuth, DEMO_ADMIN, DEMO_TEACHER, DEMO_STUDENT } from './AuthContext';
 
 interface DataContextType {
@@ -71,8 +89,18 @@ interface DataContextType {
   updateSubjectAllocation: (allocationId: string, updates: Partial<SubjectAllocation>) => Promise<void>;
   removeSubjectAllocation: (allocationId: string) => Promise<void>;
   isFacultyAuthorizedForCourse: (teacherId: string, courseId: string, divisionId?: string, batch?: string) => boolean;
-  bulkAddStudentsToDivision: (divisionId: string, students: Array<{ fullName: string; email: string; rollNo: string; yearOfStudy?: YearOfStudy }>) => Promise<{ addedCount: number; message: string }>;
+  bulkAddStudentsToDivision: (divisionId: string, students: Array<{ fullName: string; email: string; rollNo?: string; yearOfStudy?: YearOfStudy }>) => Promise<{ addedCount: number; message: string }>;
+  addStudentToDivision: (divisionId: string, studentData: { fullName: string; email: string; rollNo?: string; semester?: string }) => Promise<UserProfile>;
+  updateClassStudentInfo: (studentUid: string, divisionId: string, updates: { fullName?: string; email?: string; rollNo?: string; studentId?: string; semester?: string; yearOfStudy?: YearOfStudy; divisionId?: string }) => Promise<void>;
+  removeStudentFromDivision: (studentUid: string, divisionId: string) => Promise<void>;
   bulkAddFacultyToDepartment: (departmentId: string, facultyList: Array<{ fullName: string; email: string; facultyId: string; role?: 'teacher' | 'admin' }>) => Promise<{ addedCount: number; message: string }>;
+  seedDepartmentDemoData: (departmentId?: string) => Promise<{
+    message: string;
+    divisionsCount: number;
+    facultyCount: number;
+    studentsCount: number;
+    coursesCount: number;
+  }>;
   
   completeInstituteOnboarding: (onboardingData: {
     institute: Partial<Organization>;
@@ -157,27 +185,8 @@ interface DataContextType {
   ) => Promise<AttendanceRecord>;
   removeManualAttendance: (sessionId: string, studentUid: string) => Promise<void>;
   
-  // Intelligent Timetable Actions
-  addTimetableSlot: (slot: Omit<TimetableSlot, 'id'>) => Promise<TimetableSlot>;
-  updateTimetableSlot: (slotId: string, updates: Partial<TimetableSlot>) => Promise<void>;
-  saveWeeklyScheduleBatch: (slots: Omit<TimetableSlot, 'id'>[]) => Promise<void>;
-  deleteTimetableSlot: (slotId: string) => Promise<void>;
-  clearDepartmentSchedule: (department: string, semester: string) => Promise<void>;
-  clearDivisionTimetable: (divisionId: string, day?: DayOfWeek) => Promise<void>;
-  publishDivisionTimetable: (divisionId: string) => Promise<void>;
-  unpublishDivisionTimetable: (divisionId: string) => Promise<void>;
-  copyDayTimetable: (fromDay: DayOfWeek, toDay: DayOfWeek, divisionId: string) => Promise<number>;
-  copyDivisionTimetable: (fromDivisionId: string, toDivisionId: string) => Promise<number>;
-  checkFacultyAvailability: (
-    teacherId: string, 
-    day: DayOfWeek, 
-    startTime: string, 
-    endTime: string, 
-    currentSlotId?: string
-  ) => { available: boolean; conflictReason?: string };
-  validateTimetableConflicts: (
-    slots: TimetableSlot[]
-  ) => { hasConflicts: boolean; errors: string[] };
+  // Published Timetable Sync (Populated exclusively by validated CP-SAT Engine publications)
+  setPublishedTimetableSlots: (slots: TimetableSlot[]) => Promise<void>;
   dayConfigs: Record<string, { isWorkingDay: boolean; holidayReason?: string }>;
   setDayConfig: (divisionId: string, day: DayOfWeek, isWorkingDay: boolean, holidayReason?: string) => Promise<void>;
 
@@ -197,6 +206,45 @@ interface DataContextType {
   rejectDeviceChange: (requestId: string, teacherId: string, teacherName: string, reason?: string) => Promise<void>;
   resetStudentDevice: (studentUid: string, teacherId: string, teacherName: string) => Promise<void>;
   bindCurrentDevice: (studentUid: string, device: { deviceId: string; deviceName: string; platform?: string }) => Promise<void>;
+
+  // GFM (Guardian Faculty Member) & Agentic AI Workflows
+  leaveOdRequests: LeaveOdRequest[];
+  gfmCounselingLogs: GfmCounselingLog[];
+  agentActionQueue: AgentActionItem[];
+  outreachDispatches: GfmOutreachDispatch[];
+  submitLeaveOdRequest: (data: {
+    category: LeaveOdRequest['category'];
+    fromDate: string;
+    toDate: string;
+    reason: string;
+    proofSummary?: string;
+  }) => Promise<{ success: boolean; message: string; request?: LeaveOdRequest }>;
+  reviewLeaveOdRequest: (
+    requestId: string,
+    decision: 'approved' | 'rejected',
+    teacherId: string,
+    teacherName: string,
+    reviewerNotes?: string
+  ) => Promise<void>;
+  addGfmCounselingLog: (log: Omit<GfmCounselingLog, 'id' | 'createdAt'>) => Promise<GfmCounselingLog>;
+  updateGfmCounselingLog: (logId: string, updates: Partial<GfmCounselingLog>) => Promise<void>;
+  runGfmAgentScan: (teacherUid?: string, teacherName?: string) => Promise<GfmMorningDigest>;
+  askSahayakGfmAgent: (prompt: string, teacherUid?: string, teacherName?: string) => Promise<SahayakAgentResponse>;
+  claimGfmStudentBatch: (
+    divisionId: string,
+    count: number,
+    teacherUid?: string,
+    teacherName?: string
+  ) => Promise<{ claimedCount: number; claimedStudents: UserProfile[]; message: string }>;
+  releaseGfmStudent: (studentUid: string, teacherUid?: string) => Promise<void>;
+  releaseGfmBatch: (teacherUid?: string) => Promise<void>;
+  approveAgentAction: (
+    actionId: string,
+    teacherId: string,
+    teacherName: string,
+    editedDraftPayload?: Partial<AgentActionDraftPayload>
+  ) => Promise<void>;
+  dismissAgentAction: (actionId: string, teacherId: string, teacherName: string) => Promise<void>;
 }
 
 const DataContext = createContext<DataContextType | undefined>(undefined);
@@ -259,13 +307,29 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [organizationUsers, setOrganizationUsers] = useState<UserProfile[]>(() => {
     const saved = localStorage.getItem('smartattend_all_users');
     if (saved) {
-      try { 
+      try {
         const parsed = JSON.parse(saved);
-        if (parsed.length >= 5) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const seenUids = new Set(parsed.map((u: UserProfile) => u.uid));
+          return [...parsed, ...INITIAL_ORGANIZATION_USERS.filter(u => !seenUids.has(u.uid))];
+        }
       } catch {}
     }
     return INITIAL_ORGANIZATION_USERS;
   });
+
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+    setOrganizationUsers(prev => {
+      const idx = prev.findIndex(u => u.uid === currentUser.uid);
+      if (idx === -1) {
+        const next = [currentUser, ...prev];
+        try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+        return next;
+      }
+      return prev;
+    });
+  }, [currentUser?.uid]);
 
   const [departments, setDepartments] = useState<Department[]>(() => {
     const saved = localStorage.getItem('smartattend_departments');
@@ -320,6 +384,63 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ];
   });
 
+  const [leaveOdRequests, setLeaveOdRequests] = useState<LeaveOdRequest[]>(() => {
+    const saved = localStorage.getItem('smartattend_leave_od_requests');
+    if (saved) {
+      try { return JSON.parse(saved); } catch {}
+    }
+    return [
+      {
+        id: 'leave_demo_101',
+        organizationId: 'org_apex_tech',
+        organizationCode: 'APEX101',
+        studentUid: 'student_aarav_patel',
+        studentName: 'Aarav Patel',
+        studentRollNo: '22CS042',
+        studentEmail: 'aarav.cs22@college.edu',
+        department: 'Computer Engineering',
+        departmentId: 'dept_comp',
+        divisionId: 'div_comp_te_a',
+        divisionName: 'Division A',
+        category: 'hackathon_od',
+        fromDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
+        toDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
+        reason: 'Selected finalist for Smart India Hackathon regional screening round.',
+        proofSummary: 'SIH Official Shortlist Email #SIH-2026-441',
+        affectedSlotIds: ['slot_te_mon_1', 'slot_te_mon_2'],
+        affectedLectureCount: 2,
+        credibilityScore: 95,
+        credibilityNotes: ['Supporting proof/reference provided.', 'Impacts 2 scheduled lecture/practical slot(s).'],
+        status: 'pending',
+        requestedAt: new Date(Date.now() - 3600000 * 2).toISOString()
+      }
+    ];
+  });
+
+  const [gfmCounselingLogs, setGfmCounselingLogs] = useState<GfmCounselingLog[]>(() => {
+    const saved = localStorage.getItem('smartattend_gfm_counseling_logs');
+    if (saved) {
+      try { return JSON.parse(saved); } catch {}
+    }
+    return [];
+  });
+
+  const [agentActionQueue, setAgentActionQueue] = useState<AgentActionItem[]>(() => {
+    const saved = localStorage.getItem('smartattend_agent_action_queue');
+    if (saved) {
+      try { return JSON.parse(saved); } catch {}
+    }
+    return [];
+  });
+
+  const [outreachDispatches, setOutreachDispatches] = useState<GfmOutreachDispatch[]>(() => {
+    const saved = localStorage.getItem('smartattend_outreach_dispatches');
+    if (saved) {
+      try { return JSON.parse(saved); } catch {}
+    }
+    return [];
+  });
+
   const [dayConfigs, setDayConfigs] = useState<Record<string, { isWorkingDay: boolean; holidayReason?: string }>>(() => {
     const saved = localStorage.getItem('smartattend_day_configs');
     if (saved) {
@@ -352,7 +473,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.setItem('smartattend_divisions', JSON.stringify(divisions));
     localStorage.setItem('smartattend_subject_allocations', JSON.stringify(subjectAllocations));
     localStorage.setItem('smartattend_device_requests', JSON.stringify(deviceChangeRequests));
-  }, [courses, enrollments, requests, sessions, attendanceRecords, timetable, organizationUsers, departments, divisions, subjectAllocations, deviceChangeRequests]);
+    localStorage.setItem('smartattend_leave_od_requests', JSON.stringify(leaveOdRequests));
+    localStorage.setItem('smartattend_gfm_counseling_logs', JSON.stringify(gfmCounselingLogs));
+    localStorage.setItem('smartattend_agent_action_queue', JSON.stringify(agentActionQueue));
+    localStorage.setItem('smartattend_outreach_dispatches', JSON.stringify(outreachDispatches));
+  }, [courses, enrollments, requests, sessions, attendanceRecords, timetable, organizationUsers, departments, divisions, subjectAllocations, deviceChangeRequests, leaveOdRequests, gfmCounselingLogs, agentActionQueue, outreachDispatches]);
 
   // Real-time Firestore Sync Listeners
   useEffect(() => {
@@ -544,6 +669,90 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }, err => console.warn('Device change requests sync notice:', err));
 
+    // 12. GFM Leave & OD Requests
+    const unsubLeaveOd = onSnapshot(collection(db, 'leaveOdRequests'), (snapshot) => {
+      const items: LeaveOdRequest[] = [];
+      snapshot.forEach((docSnap) => {
+        items.push({ id: docSnap.id, ...(docSnap.data() as any) });
+      });
+      if (items.length > 0) {
+        items.sort((a, b) => new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime());
+        setLeaveOdRequests(prev => {
+          const firestoreIds = new Set(items.map(i => i.id));
+          const localOnly = prev.filter(p => !firestoreIds.has(p.id));
+          const merged = [...items, ...localOnly];
+          if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+          try {
+            localStorage.setItem('smartattend_leave_od_requests', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      }
+    }, err => console.warn('Leave/OD sync notice:', err));
+
+    // 13. GFM Counseling Logs
+    const unsubCounselingLogs = onSnapshot(collection(db, 'gfmCounselingLogs'), (snapshot) => {
+      const items: GfmCounselingLog[] = [];
+      snapshot.forEach((docSnap) => {
+        items.push({ id: docSnap.id, ...(docSnap.data() as any) });
+      });
+      if (items.length > 0) {
+        items.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setGfmCounselingLogs(prev => {
+          const firestoreIds = new Set(items.map(i => i.id));
+          const localOnly = prev.filter(p => !firestoreIds.has(p.id));
+          const merged = [...items, ...localOnly];
+          if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+          try {
+            localStorage.setItem('smartattend_gfm_counseling_logs', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      }
+    }, err => console.warn('Counseling logs sync notice:', err));
+
+    // 14. GFM Agent Action Queue
+    const unsubAgentQueue = onSnapshot(collection(db, 'agentActionQueue'), (snapshot) => {
+      const items: AgentActionItem[] = [];
+      snapshot.forEach((docSnap) => {
+        items.push({ id: docSnap.id, ...(docSnap.data() as any) });
+      });
+      if (items.length > 0) {
+        items.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setAgentActionQueue(prev => {
+          const firestoreIds = new Set(items.map(i => i.id));
+          const localOnly = prev.filter(p => !firestoreIds.has(p.id));
+          const merged = [...items, ...localOnly];
+          if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+          try {
+            localStorage.setItem('smartattend_agent_action_queue', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      }
+    }, err => console.warn('Agent action queue sync notice:', err));
+
+    // 15. GFM Parent & HOD Outreach Dispatches
+    const unsubOutreach = onSnapshot(collection(db, 'outreachDispatches'), (snapshot) => {
+      const items: GfmOutreachDispatch[] = [];
+      snapshot.forEach((docSnap) => {
+        items.push({ id: docSnap.id, ...(docSnap.data() as any) });
+      });
+      if (items.length > 0) {
+        items.sort((a, b) => new Date(b.sentAt || 0).getTime() - new Date(a.sentAt || 0).getTime());
+        setOutreachDispatches(prev => {
+          const firestoreIds = new Set(items.map(i => i.id));
+          const localOnly = prev.filter(p => !firestoreIds.has(p.id));
+          const merged = [...items, ...localOnly];
+          if (JSON.stringify(prev) === JSON.stringify(merged)) return prev;
+          try {
+            localStorage.setItem('smartattend_outreach_dispatches', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      }
+    }, err => console.warn('Outreach dispatches sync notice:', err));
+
     return () => {
       unsubCourses();
       unsubEnrollments();
@@ -556,6 +765,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubDivisions();
       unsubAllocations();
       unsubDeviceRequests();
+      unsubLeaveOd();
+      unsubCounselingLogs();
+      unsubAgentQueue();
+      unsubOutreach();
     };
   }, [isLiveFirebaseConfigured]);
 
@@ -584,6 +797,30 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const parsed = JSON.parse(e.newValue);
           setOrganizationUsers(prev => JSON.stringify(prev) === e.newValue ? prev : parsed);
+        } catch {}
+      }
+      if (e.key === 'smartattend_leave_od_requests' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          setLeaveOdRequests(prev => JSON.stringify(prev) === e.newValue ? prev : parsed);
+        } catch {}
+      }
+      if (e.key === 'smartattend_gfm_counseling_logs' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          setGfmCounselingLogs(prev => JSON.stringify(prev) === e.newValue ? prev : parsed);
+        } catch {}
+      }
+      if (e.key === 'smartattend_agent_action_queue' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          setAgentActionQueue(prev => JSON.stringify(prev) === e.newValue ? prev : parsed);
+        } catch {}
+      }
+      if (e.key === 'smartattend_outreach_dispatches' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          setOutreachDispatches(prev => JSON.stringify(prev) === e.newValue ? prev : parsed);
         } catch {}
       }
     };
@@ -1711,314 +1948,40 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Timetable slot management
-  const addTimetableSlot = async (slotData: Omit<TimetableSlot, 'id'>) => {
-    const slotId = `slot_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const newSlot: TimetableSlot = { 
-      ...slotData, 
-      id: slotId,
-      organizationId: slotData.organizationId || currentUser?.organizationId || 'org_apex_tech',
-      organizationCode: slotData.organizationCode || currentUser?.organizationCode || 'APEX101'
-    };
-
-    try {
-      if (isLiveFirebaseConfigured) {
-        await setDoc(doc(db, 'timetable', slotId), newSlot);
-      }
-    } catch (err) {
-      console.warn('Firestore timetable setDoc notice:', err);
-    }
-
-    setTimetable(prev => [...prev.filter(s => s.id !== slotId), newSlot]);
-    return newSlot;
-  };
-
-  // Bulk save whole week schedule at once
-  const saveWeeklyScheduleBatch = async (slots: Omit<TimetableSlot, 'id'>[]) => {
-    const newSlots: TimetableSlot[] = slots.map((s, idx) => ({
-      ...s,
-      id: `slot_${Date.now()}_${idx}`,
-      organizationId: s.organizationId || currentUser?.organizationId || 'org_apex_tech',
-      organizationCode: s.organizationCode || currentUser?.organizationCode || 'APEX101'
-    }));
-
-    try {
-      if (isLiveFirebaseConfigured) {
-        const batch = writeBatch(db);
-        for (const slot of newSlots) {
-          batch.set(doc(db, 'timetable', slot.id), slot);
-        }
-        await batch.commit();
-      }
-    } catch (err) {
-      console.warn('Firestore timetable batch set notice:', err);
-    }
-
-    setTimetable(prev => [...prev, ...newSlots]);
-  };
-
-  const updateTimetableSlot = async (slotId: string, updates: Partial<TimetableSlot>) => {
-    try {
-      if (isLiveFirebaseConfigured) {
-        await updateDoc(doc(db, 'timetable', slotId), updates);
-      }
-    } catch (err) {
-      console.warn('Firestore timetable updateDoc notice:', err);
-    }
-    setTimetable(prev => prev.map(s => s.id === slotId ? { ...s, ...updates } : s));
-  };
-
-  const deleteTimetableSlot = async (slotId: string) => {
-    try {
-      if (isLiveFirebaseConfigured) {
-        await deleteDoc(doc(db, 'timetable', slotId));
-      }
-    } catch (err) {
-      console.warn('Firestore timetable deleteDoc notice:', err);
-    }
-    setTimetable(prev => prev.filter(s => s.id !== slotId));
-  };
-
-  const clearDivisionTimetable = async (divisionId: string, day?: DayOfWeek) => {
-    if (isLiveFirebaseConfigured) {
-      const batch = writeBatch(db);
-      const toDelete = timetable.filter(s => {
-        if (s.divisionId !== divisionId) return false;
-        if (day && s.dayOfWeek !== day) return false;
-        return true;
-      });
-      toDelete.forEach(s => batch.delete(doc(db, 'timetable', s.id)));
-      await batch.commit();
-    }
-    setTimetable(prev => prev.filter(s => {
-      if (s.divisionId !== divisionId) return true;
-      if (day && s.dayOfWeek !== day) return true;
-      return false;
-    }));
-  };
-
-  const publishDivisionTimetable = async (divisionId: string) => {
-    try {
-      if (isLiveFirebaseConfigured) {
-        const batch = writeBatch(db);
-        const toPublish = timetable.filter(s => s.divisionId === divisionId);
-        toPublish.forEach(s => batch.update(doc(db, 'timetable', s.id), { status: 'published' }));
-        if (toPublish.length > 0) {
-          await batch.commit();
-        }
-      }
-    } catch (err) {
-      console.warn('Firestore publishDivisionTimetable notice:', err);
-    }
-    setTimetable(prev => prev.map(s => s.divisionId === divisionId ? { ...s, status: 'published' as const } : s));
-  };
-
-  const unpublishDivisionTimetable = async (divisionId: string) => {
-    try {
-      if (isLiveFirebaseConfigured) {
-        const batch = writeBatch(db);
-        const toUnpublish = timetable.filter(s => s.divisionId === divisionId);
-        toUnpublish.forEach(s => batch.update(doc(db, 'timetable', s.id), { status: 'draft' }));
-        if (toUnpublish.length > 0) {
-          await batch.commit();
-        }
-      }
-    } catch (err) {
-      console.warn('Firestore unpublishDivisionTimetable notice:', err);
-    }
-    setTimetable(prev => prev.map(s => s.divisionId === divisionId ? { ...s, status: 'draft' as const } : s));
-  };
-
-  const copyDayTimetable = async (fromDay: DayOfWeek, toDay: DayOfWeek, divisionId: string): Promise<number> => {
-    const sourceSlots = timetable.filter(s => s.divisionId === divisionId && s.dayOfWeek === fromDay);
-    if (sourceSlots.length === 0) return 0;
-
-    // Filter out existing slots on destination day
-    const cleanExisting = timetable.filter(s => !(s.divisionId === divisionId && s.dayOfWeek === toDay));
-
-    const copiedSlots: TimetableSlot[] = sourceSlots.map((s, idx) => ({
-      ...s,
-      id: `slot_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
-      dayOfWeek: toDay,
-      status: 'draft'
-    }));
-
-    try {
-      if (isLiveFirebaseConfigured) {
-        const batch = writeBatch(db);
-        const oldDest = timetable.filter(s => s.divisionId === divisionId && s.dayOfWeek === toDay);
-        oldDest.forEach(s => batch.delete(doc(db, 'timetable', s.id)));
-        copiedSlots.forEach(s => batch.set(doc(db, 'timetable', s.id), s));
-        await batch.commit();
-      }
-    } catch (err) {
-      console.warn('Firestore copyDayTimetable notice:', err);
-    }
-
-    setTimetable([...cleanExisting, ...copiedSlots]);
-    return copiedSlots.length;
-  };
-
-  const copyDivisionTimetable = async (fromDivisionId: string, toDivisionId: string): Promise<number> => {
-    const targetDivision = divisions.find(d => d.id === toDivisionId);
-    if (!targetDivision) return 0;
-
-    const sourceSlots = timetable.filter(s => s.divisionId === fromDivisionId);
-    if (sourceSlots.length === 0) return 0;
-
-    const cleanExisting = timetable.filter(s => s.divisionId !== toDivisionId);
-
-    const copiedSlots: TimetableSlot[] = sourceSlots.map((s, idx) => ({
-      ...s,
-      id: `slot_${Date.now()}_div_${idx}_${Math.random().toString(36).substring(2, 6)}`,
-      divisionId: toDivisionId,
-      divisionName: targetDivision.name,
-      departmentId: targetDivision.departmentId,
-      department: targetDivision.departmentName,
-      yearOfStudy: targetDivision.yearOfStudy,
-      status: 'draft'
-    }));
-
-    try {
-      if (isLiveFirebaseConfigured) {
-        const batch = writeBatch(db);
-        const oldDest = timetable.filter(s => s.divisionId === toDivisionId);
-        oldDest.forEach(s => batch.delete(doc(db, 'timetable', s.id)));
-        copiedSlots.forEach(s => batch.set(doc(db, 'timetable', s.id), s));
-        await batch.commit();
-      }
-    } catch (err) {
-      console.warn('Firestore copyDivisionTimetable notice:', err);
-    }
-
-    setTimetable([...cleanExisting, ...copiedSlots]);
-    return copiedSlots.length;
-  };
-
-  // Smart Faculty Availability Check across entire institute
-  const isTimeOverlapping = (startA: string, endA: string, startB: string, endB: string): boolean => {
-    return startA < endB && endA > startB;
-  };
-
-  const checkFacultyAvailability = (
-    teacherId: string, 
-    day: DayOfWeek, 
-    startTime: string, 
-    endTime: string, 
-    currentSlotId?: string
-  ): { available: boolean; conflictReason?: string } => {
-    if (!teacherId || !startTime || !endTime) return { available: true };
-
-    for (const slot of timetable) {
-      if (currentSlotId && slot.id === currentSlotId) continue;
-      if (slot.dayOfWeek !== day) continue;
-      if (slot.sessionType === 'break') continue;
-
-      if (isTimeOverlapping(startTime, endTime, slot.startTime, slot.endTime)) {
-        const isPrimary = slot.teacherId === teacherId;
-        const isAdditional = slot.additionalTeacherIds?.includes(teacherId);
-
-        if (isPrimary || isAdditional) {
-          const divInfo = slot.divisionName ? `${slot.yearOfStudy ? slot.yearOfStudy + ' ' : ''}${slot.divisionName}` : (slot.department || 'another class');
-          const role = isPrimary ? 'Teaching' : 'Assisting in';
-          const reason = `${role} ${slot.courseCode || 'Lecture'} (${slot.startTime}–${slot.endTime}) in ${divInfo} [${slot.room || 'Room'}]`;
-          return { available: false, conflictReason: reason };
-        }
-      }
-    }
-
-    return { available: true };
-  };
-
-  // Comprehensive Timetable Conflict Validation
-  const validateTimetableConflicts = (
-    slots: TimetableSlot[]
-  ): { hasConflicts: boolean; errors: string[] } => {
-    const errors: string[] = [];
-
-    // 1. Validate time boundaries
-    for (const s of slots) {
-      if (s.startTime >= s.endTime) {
-        errors.push(`Invalid slot on ${s.dayOfWeek}: Start time (${s.startTime}) must be strictly earlier than end time (${s.endTime}).`);
-      }
-    }
-
-    // 2. Division internal overlaps
-    for (let i = 0; i < slots.length; i++) {
-      for (let j = i + 1; j < slots.length; j++) {
-        const a = slots[i];
-        const b = slots[j];
-
-        if (a.dayOfWeek === b.dayOfWeek && a.divisionId === b.divisionId) {
-          if (isTimeOverlapping(a.startTime, a.endTime, b.startTime, b.endTime)) {
-            const descA = a.sessionType === 'break' ? `Break (${a.notes || 'Break'})` : `${a.courseCode || 'Session'} (${a.startTime}–${a.endTime})`;
-            const descB = b.sessionType === 'break' ? `Break (${b.notes || 'Break'})` : `${b.courseCode || 'Session'} (${b.startTime}–${b.endTime})`;
-            errors.push(`Overlap in ${a.divisionName || 'Division'} on ${a.dayOfWeek}: ${descA} clashes with ${descB}.`);
-          }
-        }
-      }
-    }
-
-    // 3. Faculty and Room availability across entire institute
-    for (const s of slots) {
-      if (s.sessionType === 'break') continue;
-
-      if (s.teacherId) {
-        const check = checkFacultyAvailability(s.teacherId, s.dayOfWeek, s.startTime, s.endTime, s.id);
-        if (!check.available) {
-          errors.push(`Faculty Clashing: ${s.teacherName} is unavailable on ${s.dayOfWeek} (${s.startTime}–${s.endTime}) &bull; ${check.conflictReason}`);
-        }
-      }
-
-      if (s.additionalTeacherIds && s.additionalTeacherIds.length > 0) {
-        s.additionalTeacherIds.forEach((secId, idx) => {
-          const secName = s.additionalTeacherNames?.[idx] || 'Co-Faculty';
-          const check = checkFacultyAvailability(secId, s.dayOfWeek, s.startTime, s.endTime, s.id);
-          if (!check.available) {
-            errors.push(`Co-Faculty Clashing: ${secName} is unavailable on ${s.dayOfWeek} (${s.startTime}–${s.endTime}) &bull; ${check.conflictReason}`);
-          }
-        });
-      }
-
-      // Room check against OTHER divisions
-      if (s.room && s.room.trim() !== '') {
-        const cleanRoom = s.room.trim().toLowerCase();
-        for (const other of timetable) {
-          if (other.id === s.id) continue;
-          if (other.divisionId === s.divisionId) continue; // Same division internal overlap is handled above
-          if (other.dayOfWeek !== s.dayOfWeek) continue;
-          if (!other.room || other.room.trim().toLowerCase() !== cleanRoom) continue;
-
-          if (isTimeOverlapping(s.startTime, s.endTime, other.startTime, other.endTime)) {
-            errors.push(`Room Clashing: "${s.room}" is already reserved on ${s.dayOfWeek} (${other.startTime}–${other.endTime}) by ${other.divisionName || other.department}.`);
-          }
-        }
-      }
-    }
-
-    return {
-      hasConflicts: errors.length > 0,
-      errors: Array.from(new Set(errors))
-    };
-  };
-
-  const clearDepartmentSchedule = async (department: string, semester: string) => {
-    const toDelete = timetable.filter(
-      s => s.department === department && 
-           s.semester === semester &&
-           (s.organizationId || 'org_apex_tech') === currentOrgId
+  // Sync Published Timetable Version into ERP Active Schedule
+  // Ensures Live Attendance, Teacher Agenda, Student Schedule & GFM Free-Slot Finder reflect CP-SAT published output.
+  const setPublishedTimetableSlots = async (publishedSlots: TimetableSlot[]) => {
+    const cleanSlots = publishedSlots.map(s =>
+      stripUndefined({
+        ...s,
+        organizationId: s.organizationId || currentUser?.organizationId || 'org_apex_tech',
+        organizationCode: s.organizationCode || currentUser?.organizationCode || 'APEX101',
+        status: 'published' as const
+      })
     );
 
+    const otherOrgSlots = timetable.filter(
+      t => (t.organizationId || 'org_apex_tech') !== (currentUser?.organizationId || 'org_apex_tech')
+    );
+    const nextAll = [...otherOrgSlots, ...cleanSlots];
+
+    setTimetable(nextAll);
+    try {
+      localStorage.setItem('smartattend_timetable', JSON.stringify(nextAll));
+    } catch {}
+
     if (isLiveFirebaseConfigured) {
-      const batch = writeBatch(db);
-      toDelete.forEach(s => {
-        batch.delete(doc(db, 'timetable', s.id));
-      });
-      await batch.commit();
-    } else {
-      setTimetable(prev => prev.filter(
-        s => !(s.department === department && s.semester === semester)
-      ));
+      try {
+        const batch = writeBatch(db);
+        const existingScoped = timetable.filter(
+          t => (t.organizationId || 'org_apex_tech') === (currentUser?.organizationId || 'org_apex_tech')
+        );
+        existingScoped.forEach(s => batch.delete(doc(db, 'timetable', s.id)));
+        cleanSlots.forEach(s => batch.set(doc(db, 'timetable', s.id), s));
+        await batch.commit();
+      } catch (err) {
+        console.warn('Firestore setPublishedTimetableSlots notice:', err);
+      }
     }
   };
 
@@ -2103,14 +2066,23 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Department Hierarchy CRUD
   const addDepartmentHierarchy = async (data: Omit<Department, 'id'>) => {
-    const deptId = `dept_${data.code.toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now()}`;
-    const newDept: Department = {
+    const orgId = data.organizationId || userOrgId;
+    const orgCode = (data.organizationCode || userOrgCode || 'APEX101').toUpperCase();
+    const orgSlug = orgCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'org';
+    const deptSlug = data.code.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const deptId = `${orgSlug}_dept_${deptSlug}_${Date.now()}`;
+    const generatedCodes = buildDepartmentJoinCodes(orgCode, data.code);
+
+    const newDept = stripUndefined<Department>({
       ...data,
       id: deptId,
-      organizationId: data.organizationId || userOrgId,
-      organizationCode: data.organizationCode || userOrgCode || 'APEX101',
+      code: data.code.trim().toUpperCase(),
+      organizationId: orgId,
+      organizationCode: orgCode,
+      hodJoinCode: (data.hodJoinCode || generatedCodes.hodJoinCode).toUpperCase(),
+      facultyJoinCode: (data.facultyJoinCode || generatedCodes.facultyJoinCode).toUpperCase(),
       createdAt: new Date().toISOString()
-    };
+    });
     try {
       if (isLiveFirebaseConfigured) {
         await setDoc(doc(db, 'departments', deptId), newDept);
@@ -2203,21 +2175,85 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  // Keep UserProfile.isClassTeacher / divisionId / divisionName synced with Division.classTeacherId
+  const syncClassTeacherFlags = async (nextDivisions: Division[], affectedTeacherIds: Array<string | undefined>) => {
+    const uniqueIds = Array.from(new Set(affectedTeacherIds.filter((id): id is string => Boolean(id))));
+    if (uniqueIds.length === 0) return;
+
+    const updatesMap = new Map<string, { isClassTeacher: boolean; divisionId?: string; divisionName?: string }>();
+    for (const uid of uniqueIds) {
+      const assignedDiv = nextDivisions.find(d => d.classTeacherId === uid);
+      updatesMap.set(uid, {
+        isClassTeacher: Boolean(assignedDiv),
+        divisionId: assignedDiv?.id,
+        divisionName: assignedDiv?.name
+      });
+    }
+
+    setOrganizationUsers(prev => {
+      const next = prev.map(u => {
+        const patch = updatesMap.get(u.uid);
+        if (!patch) return u;
+        return stripUndefined({
+          ...u,
+          isClassTeacher: patch.isClassTeacher,
+          divisionId: patch.divisionId,
+          divisionName: patch.divisionName,
+          updatedAt: new Date().toISOString()
+        });
+      });
+      try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (currentUser && updatesMap.has(currentUser.uid)) {
+      const patch = updatesMap.get(currentUser.uid)!;
+      try {
+        localStorage.setItem(
+          'smartattend_current_user',
+          JSON.stringify(stripUndefined({ ...currentUser, ...patch }))
+        );
+      } catch {}
+    }
+
+    if (isLiveFirebaseConfigured) {
+      for (const [uid, patch] of updatesMap.entries()) {
+        try {
+          await updateDoc(doc(db, 'users', uid), {
+            isClassTeacher: patch.isClassTeacher,
+            divisionId: patch.divisionId || null,
+            divisionName: patch.divisionName || null,
+            updatedAt: new Date().toISOString()
+          });
+        } catch (e) {
+          console.warn('syncClassTeacherFlags firestore notice:', e);
+        }
+      }
+    }
+  };
+
   // Division CRUD
   const addDivision = async (data: Omit<Division, 'id'>) => {
+    const orgId = data.organizationId || userOrgId;
+    const orgCode = (data.organizationCode || userOrgCode || 'APEX101').toUpperCase();
     const divId = `div_${data.departmentCode.toLowerCase()}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    const yrShort = data.yearOfStudy === 'First Year' ? 'FE' : data.yearOfStudy === 'Second Year' ? 'SE' : data.yearOfStudy === 'Third Year' ? 'TE' : 'BE';
-    const divLetter = data.name.replace(/Division\s*/i, '').trim() || 'A';
-    const divCode = data.divisionCode || `${(data.departmentCode || 'DEPT').toUpperCase()}-${yrShort}-${divLetter.toUpperCase()}`;
+    const divCode =
+      data.divisionCode ||
+      buildDivisionJoinCode({
+        organizationCode: orgCode,
+        departmentCode: data.departmentCode,
+        yearOfStudy: data.yearOfStudy,
+        divisionName: data.name
+      });
 
-    const newDiv: Division = {
+    const newDiv = stripUndefined<Division>({
       ...data,
       id: divId,
       divisionCode: divCode,
-      organizationId: data.organizationId || userOrgId,
-      organizationCode: data.organizationCode || userOrgCode || 'APEX101',
+      organizationId: orgId,
+      organizationCode: orgCode,
       createdAt: new Date().toISOString()
-    };
+    });
     try {
       if (isLiveFirebaseConfigured) {
         await setDoc(doc(db, 'divisions', divId), newDiv);
@@ -2225,22 +2261,39 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (e) {
       console.warn('addDivision firestore notice:', e);
     }
-    setDivisions(prev => [newDiv, ...prev.filter(d => d.id !== divId)]);
+    const nextDivisions = [newDiv, ...divisions.filter(d => d.id !== divId)];
+    setDivisions(nextDivisions);
+    await syncClassTeacherFlags(nextDivisions, [newDiv.classTeacherId]);
     return newDiv;
   };
 
   const updateDivision = async (id: string, updates: Partial<Division>) => {
+    const existingDiv = divisions.find(d => d.id === id);
+    const cleanedUpdates: Partial<Division> = stripUndefined({ ...updates });
+    const firestoreUpdates: Record<string, any> = { ...updates };
+    if ('classTeacherId' in updates && !updates.classTeacherId) {
+      cleanedUpdates.classTeacherId = undefined;
+      cleanedUpdates.classTeacherName = undefined;
+      cleanedUpdates.classTeacherEmail = undefined;
+      firestoreUpdates.classTeacherId = null;
+      firestoreUpdates.classTeacherName = null;
+      firestoreUpdates.classTeacherEmail = null;
+    }
+
     try {
       if (isLiveFirebaseConfigured) {
-        await updateDoc(doc(db, 'divisions', id), updates);
+        await updateDoc(doc(db, 'divisions', id), firestoreUpdates);
       }
     } catch (e) {
       console.warn('updateDivision firestore notice:', e);
     }
-    setDivisions(prev => prev.map(d => d.id === id ? { ...d, ...updates } : d));
+    const nextDivisions = divisions.map(d => d.id === id ? { ...d, ...cleanedUpdates } : d);
+    setDivisions(nextDivisions);
+    await syncClassTeacherFlags(nextDivisions, [existingDiv?.classTeacherId, updates.classTeacherId]);
   };
 
   const deleteDivision = async (id: string) => {
+    const existingDiv = divisions.find(d => d.id === id);
     try {
       if (isLiveFirebaseConfigured) {
         await deleteDoc(doc(db, 'divisions', id));
@@ -2248,7 +2301,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (e) {
       console.warn('deleteDivision firestore notice:', e);
     }
-    setDivisions(prev => prev.filter(d => d.id !== id));
+    const nextDivisions = divisions.filter(d => d.id !== id);
+    setDivisions(nextDivisions);
+    await syncClassTeacherFlags(nextDivisions, [existingDiv?.classTeacherId]);
   };
 
   // Subject Allocation with Duplicate Protection & Admin Authorization
@@ -2328,37 +2383,65 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSubjectAllocations(prev => prev.filter(a => a.id !== allocationId));
   };
 
-  // Bulk Operations
+  // Bulk Operations & Class Teacher Roster Authority (Add / Update / Remove Class Students)
+  const canManageDivisionStudents = (divisionId: string): boolean => {
+    if (!currentUser) return false;
+    if (currentUser.role === 'admin' || currentUser.role === 'dept_admin' || currentUser.isHOD) return true;
+    const div = divisions.find(d => d.id === divisionId);
+    if (!div) return false;
+    return (
+      div.classTeacherId === currentUser.uid ||
+      (Boolean(currentUser.email) && div.classTeacherEmail?.toLowerCase() === currentUser.email.toLowerCase())
+    );
+  };
+
   const bulkAddStudentsToDivision = async (
     divisionId: string, 
-    studentsList: Array<{ fullName: string; email: string; rollNo: string; yearOfStudy?: YearOfStudy }>
+    studentsList: Array<{ fullName: string; email: string; rollNo?: string; yearOfStudy?: YearOfStudy }>
   ) => {
     const targetDivision = divisions.find(d => d.id === divisionId);
     if (!targetDivision) return { addedCount: 0, message: 'Division not found' };
 
+    const orgCode = (targetDivision.organizationCode || userOrgCode || 'APEX101').toUpperCase();
+    const orgUsersPool = [...organizationUsers];
     const newUsers: UserProfile[] = [];
+
     for (const s of studentsList) {
       const studentUid = `student_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      const profile: UserProfile = {
+      const assignedId = (
+        s.rollNo?.trim() ||
+        generateInstituteUserId({
+          organizationCode: orgCode,
+          departmentCode: targetDivision.departmentCode,
+          departmentName: targetDivision.departmentName,
+          role: 'student',
+          yearOfStudy: s.yearOfStudy || targetDivision.yearOfStudy,
+          existingUsers: orgUsersPool
+        })
+      ).toUpperCase();
+
+      const profile: UserProfile = stripUndefined({
         uid: studentUid,
         fullName: s.fullName.trim(),
         email: s.email.trim(),
         role: 'student',
-        studentId: s.rollNo.trim(),
-        rollNo: s.rollNo.trim(),
-        organizationId: userOrgId,
-        organizationCode: userOrgCode || 'APEX101',
+        studentId: assignedId,
+        rollNo: assignedId,
+        organizationId: targetDivision.organizationId || userOrgId,
+        organizationCode: orgCode,
         organizationName: currentUser?.organizationName || 'Institute',
         department: targetDivision.departmentName,
         departmentId: targetDivision.departmentId,
         yearOfStudy: s.yearOfStudy || targetDivision.yearOfStudy,
         divisionId: targetDivision.id,
         divisionName: targetDivision.name,
+        divisionCode: targetDivision.divisionCode,
         academicYear: targetDivision.academicYear,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
-      };
+      });
       newUsers.push(profile);
+      orgUsersPool.push(profile);
       try {
         if (isLiveFirebaseConfigured) {
           await setDoc(doc(db, 'users', studentUid), profile);
@@ -2368,7 +2451,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
-    setOrganizationUsers(prev => [...newUsers, ...prev]);
+    setOrganizationUsers(prev => {
+      const next = [...newUsers, ...prev];
+      try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+      return next;
+    });
     await updateDivision(divisionId, {
       studentCount: (targetDivision.studentCount || 0) + newUsers.length
     });
@@ -2377,6 +2464,167 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       addedCount: newUsers.length, 
       message: `Successfully added ${newUsers.length} students to ${targetDivision.departmentName} - ${targetDivision.name}` 
     };
+  };
+
+  const addStudentToDivision = async (
+    divisionId: string,
+    studentData: { fullName: string; email: string; rollNo?: string; semester?: string }
+  ): Promise<UserProfile> => {
+    if (!canManageDivisionStudents(divisionId)) {
+      throw new Error('Unauthorized: Only the assigned Class Teacher or HOD can add students to this division.');
+    }
+    const targetDivision = divisions.find(d => d.id === divisionId);
+    if (!targetDivision) {
+      throw new Error('Division not found.');
+    }
+
+    const orgCode = (targetDivision.organizationCode || userOrgCode || 'APEX101').toUpperCase();
+    const orgId = targetDivision.organizationId || userOrgId;
+    const assignedId = (
+      studentData.rollNo?.trim() ||
+      generateInstituteUserId({
+        organizationCode: orgCode,
+        departmentCode: targetDivision.departmentCode,
+        departmentName: targetDivision.departmentName,
+        role: 'student',
+        yearOfStudy: targetDivision.yearOfStudy,
+        existingUsers: organizationUsers.filter(u => (u.organizationCode || '').toUpperCase() === orgCode)
+      })
+    ).toUpperCase();
+
+    const studentUid = `student_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const newStudent: UserProfile = stripUndefined({
+      uid: studentUid,
+      fullName: studentData.fullName.trim(),
+      email: studentData.email.trim(),
+      role: 'student',
+      studentId: assignedId,
+      rollNo: assignedId,
+      semester: studentData.semester?.trim() || undefined,
+      organizationId: orgId,
+      organizationCode: orgCode,
+      organizationName: currentUser?.organizationName || 'Institute',
+      department: targetDivision.departmentName,
+      departmentId: targetDivision.departmentId,
+      yearOfStudy: targetDivision.yearOfStudy,
+      divisionId: targetDivision.id,
+      divisionName: targetDivision.name,
+      divisionCode: targetDivision.divisionCode,
+      academicYear: targetDivision.academicYear,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await setDoc(doc(db, 'users', studentUid), newStudent);
+      } catch (e) {
+        console.warn('addStudentToDivision firestore notice:', e);
+      }
+    }
+
+    setOrganizationUsers(prev => {
+      const next = [newStudent, ...prev.filter(u => u.email.toLowerCase() !== newStudent.email.toLowerCase())];
+      try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    await updateDivision(divisionId, {
+      studentCount: (targetDivision.studentCount || 0) + 1
+    });
+
+    return newStudent;
+  };
+
+  const updateClassStudentInfo = async (
+    studentUid: string,
+    divisionId: string,
+    updates: {
+      fullName?: string;
+      email?: string;
+      rollNo?: string;
+      studentId?: string;
+      semester?: string;
+      yearOfStudy?: YearOfStudy;
+      divisionId?: string;
+    }
+  ): Promise<void> => {
+    if (!canManageDivisionStudents(divisionId)) {
+      throw new Error('Unauthorized: Only the assigned Class Teacher or HOD can update student information.');
+    }
+
+    const targetDiv = updates.divisionId ? divisions.find(d => d.id === updates.divisionId) : divisions.find(d => d.id === divisionId);
+    const cleanPatch: Partial<UserProfile> = stripUndefined({
+      ...(updates.fullName !== undefined ? { fullName: updates.fullName.trim() } : {}),
+      ...(updates.email !== undefined ? { email: updates.email.trim() } : {}),
+      ...(updates.rollNo !== undefined ? { rollNo: updates.rollNo.trim().toUpperCase(), studentId: updates.rollNo.trim().toUpperCase() } : {}),
+      ...(updates.studentId !== undefined ? { studentId: updates.studentId.trim().toUpperCase() } : {}),
+      ...(updates.semester !== undefined ? { semester: updates.semester.trim() } : {}),
+      ...(updates.yearOfStudy !== undefined ? { yearOfStudy: updates.yearOfStudy } : {}),
+      ...(targetDiv
+        ? {
+            divisionId: targetDiv.id,
+            divisionName: targetDiv.name,
+            divisionCode: targetDiv.divisionCode,
+            yearOfStudy: updates.yearOfStudy || targetDiv.yearOfStudy
+          }
+        : {}),
+      updatedAt: new Date().toISOString()
+    });
+
+    setOrganizationUsers(prev => {
+      const next = prev.map(u => (u.uid === studentUid ? { ...u, ...cleanPatch } : u));
+      try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    setEnrollments(prev =>
+      prev.map(e =>
+        e.studentUid === studentUid
+          ? {
+              ...e,
+              ...(cleanPatch.fullName ? { studentName: cleanPatch.fullName } : {}),
+              ...(cleanPatch.rollNo ? { studentRollNo: cleanPatch.rollNo } : {}),
+              ...(cleanPatch.email ? { studentEmail: cleanPatch.email } : {})
+            }
+          : e
+      )
+    );
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'users', studentUid), cleanPatch);
+      } catch (e) {
+        console.warn('updateClassStudentInfo firestore notice:', e);
+      }
+    }
+  };
+
+  const removeStudentFromDivision = async (studentUid: string, divisionId: string): Promise<void> => {
+    if (!canManageDivisionStudents(divisionId)) {
+      throw new Error('Unauthorized: Only the assigned Class Teacher or HOD can remove students from this division.');
+    }
+    const targetDivision = divisions.find(d => d.id === divisionId);
+
+    setOrganizationUsers(prev => {
+      const next = prev.filter(u => u.uid !== studentUid);
+      try { localStorage.setItem('smartattend_all_users', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (targetDivision) {
+      await updateDivision(divisionId, {
+        studentCount: Math.max(0, (targetDivision.studentCount || 1) - 1)
+      });
+    }
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await deleteDoc(doc(db, 'users', studentUid));
+      } catch (e) {
+        console.warn('removeStudentFromDivision firestore notice:', e);
+      }
+    }
   };
 
   const bulkAddFacultyToDepartment = async (
@@ -2420,6 +2668,114 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   };
 
+  // Seed realistic Computer Engineering demo data (faculty, students, divisions, courses, allocations & timetable config)
+  const seedDepartmentDemoData = async (departmentId?: string) => {
+    const orgId = currentUser?.organizationId || userOrgId || 'org_tae27';
+    const orgCode = (currentUser?.organizationCode || userOrgCode || 'TAE27').toUpperCase();
+    const orgName = currentUser?.organizationName || `Institute (${orgCode})`;
+
+    let targetDept =
+      (departmentId ? departments.find(d => d.id === departmentId) : undefined) ||
+      departments.find(d => d.name.toLowerCase().includes('computer') || d.code?.toUpperCase() === 'COMP') ||
+      departments[0];
+
+    if (!targetDept) {
+      targetDept = await addDepartmentHierarchy({
+        name: 'Computer Engineering',
+        code: 'COMP',
+        organizationId: orgId,
+        organizationCode: orgCode,
+        hodId: currentUser?.uid,
+        hodName: currentUser?.fullName,
+        hodEmail: currentUser?.email
+      });
+    }
+
+    const bundle = buildCompEngineeringSeedPayload({
+      organizationId: orgId,
+      organizationCode: orgCode,
+      organizationName: orgName,
+      departmentId: targetDept.id,
+      departmentName: targetDept.name,
+      departmentCode: targetDept.code
+    });
+
+    const mergeByKey = <T,>(existing: T[], incoming: T[], keyFn: (item: T) => string): T[] => {
+      const incomingKeys = new Set(incoming.map(keyFn));
+      return [...incoming, ...existing.filter(item => !incomingKeys.has(keyFn(item)))];
+    };
+
+    const nextDivisions = mergeByKey(divisions, bundle.divisions, d => d.id);
+    const nextUsers = mergeByKey(organizationUsers, [...bundle.faculty, ...bundle.students], u => u.uid);
+    const nextCourses = mergeByKey(courses, bundle.courses, c => c.id);
+    const nextAllocations = mergeByKey(subjectAllocations, bundle.allocations, a => a.id);
+    const nextEnrollments = mergeByKey(enrollments, bundle.enrollments, e => e.id);
+    const nextSessions = mergeByKey(sessions, bundle.sessions, s => s.id);
+    const nextRecords = mergeByKey(attendanceRecords, bundle.attendanceRecords, r => r.id);
+
+    setDivisions(nextDivisions);
+    setOrganizationUsers(nextUsers);
+    setCourses(nextCourses);
+    setSubjectAllocations(nextAllocations);
+    setEnrollments(nextEnrollments);
+    setSessions(nextSessions);
+    setAttendanceRecords(nextRecords);
+
+    try {
+      localStorage.setItem('smartattend_divisions', JSON.stringify(nextDivisions));
+      localStorage.setItem('smartattend_all_users', JSON.stringify(nextUsers));
+      localStorage.setItem('smartattend_courses', JSON.stringify(nextCourses));
+      localStorage.setItem('smartattend_subject_allocations', JSON.stringify(nextAllocations));
+      localStorage.setItem('smartattend_enrollments', JSON.stringify(nextEnrollments));
+      localStorage.setItem('smartattend_sessions', JSON.stringify(nextSessions));
+      localStorage.setItem('smartattend_attendance_records', JSON.stringify(nextRecords));
+    } catch {}
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        const writeChunked = async (collName: string, items: Array<{ id?: string; uid?: string }>) => {
+          for (let i = 0; i < items.length; i += 40) {
+            const batch = writeBatch(db);
+            items.slice(i, i + 40).forEach(item => {
+              const docId = item.id || item.uid!;
+              batch.set(doc(db, collName, docId), stripUndefined(item));
+            });
+            await batch.commit();
+          }
+        };
+        await writeChunked('divisions', bundle.divisions);
+        await writeChunked('users', [...bundle.faculty, ...bundle.students]);
+        await writeChunked('courses', bundle.courses);
+        await writeChunked('subjectAllocations', bundle.allocations);
+        await writeChunked('enrollments', bundle.enrollments);
+        await writeChunked('attendanceSessions', bundle.sessions);
+        await writeChunked('attendanceRecords', bundle.attendanceRecords);
+      } catch (err) {
+        console.warn('Firestore seedDepartmentDemoData notice:', err);
+      }
+    }
+
+    // Also sync directly into MongoDB Timetable Engine if backend :5001 is reachable
+    try {
+      await timetableApi.syncErp(currentUser, {
+        departmentId: targetDept.id,
+        semesterId: 'sem_current',
+        ...bundle.timetableSyncPayload,
+        timeSlots: DEFAULT_COLLEGE_TIME_SLOTS
+      });
+    } catch (err) {
+      console.warn('Timetable MongoDB auto-sync notice:', err);
+    }
+
+    return {
+      message: `Loaded ${orgCode} ${targetDept.name} demo dataset: ${bundle.divisions.length} divisions (SE-A, TE-A, BE-A), ${bundle.faculty.length} faculty, ${bundle.courses.length} assigned subjects & allocations, ${bundle.students.length} students, and 6 labs/rooms synced to Timetable Engine.`,
+      divisionsCount: bundle.divisions.length,
+      facultyCount: bundle.faculty.length,
+      studentsCount: bundle.students.length,
+      coursesCount: bundle.courses.length
+    };
+  };
+
   // Complete Institute Onboarding Wizard Batch Execution
   const completeInstituteOnboarding = async (onboardingData: {
     institute: Partial<Organization>;
@@ -2430,16 +2786,30 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }) => {
     const currentOrgData = localStorage.getItem('smartattend_current_org');
     const existingOrg = currentOrgData ? JSON.parse(currentOrgData) : {};
-    const updatedOrg = {
+    const targetOrgCode = (
+      onboardingData.institute.code ||
+      existingOrg.code ||
+      userOrgCode ||
+      'APEX101'
+    ).toUpperCase();
+    const targetOrgId =
+      existingOrg.id ||
+      onboardingData.institute.id ||
+      (targetOrgCode === 'APEX101' ? 'org_apex_tech' : `org_${targetOrgCode.toLowerCase()}`);
+    const orgSlug = targetOrgCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'org';
+
+    const updatedOrg = stripUndefined({
       ...existingOrg,
       ...onboardingData.institute,
+      id: targetOrgId,
+      code: targetOrgCode,
       departments: onboardingData.departments.map(d => d.name),
       onboardingCompleted: true
-    };
+    });
     localStorage.setItem('smartattend_current_org', JSON.stringify(updatedOrg));
     if (isLiveFirebaseConfigured && updatedOrg.id) {
       try {
-        await updateDoc(doc(db, 'organizations', updatedOrg.id), updatedOrg);
+        await setDoc(doc(db, 'organizations', updatedOrg.id), updatedOrg, { merge: true });
       } catch (e) {
         console.warn('Onboarding org update notice:', e);
       }
@@ -2447,17 +2817,22 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const createdDepts: Department[] = [];
     for (const d of onboardingData.departments) {
-      const deptId = `dept_${d.code.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-      const newD: Department = {
+      const deptSlug = d.code.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const deptId = targetOrgId === 'org_apex_tech' ? `dept_${deptSlug}` : `${orgSlug}_dept_${deptSlug}`;
+      const cleanDeptCode = d.code.trim().toUpperCase();
+      const codes = buildDepartmentJoinCodes(targetOrgCode, cleanDeptCode);
+      const newD = stripUndefined<Department>({
         id: deptId,
-        organizationId: userOrgId,
-        organizationCode: userOrgCode || updatedOrg.code || 'APEX101',
+        organizationId: targetOrgId,
+        organizationCode: targetOrgCode,
         name: d.name,
-        code: d.code,
-        hodName: d.hodName,
-        hodEmail: d.hodEmail,
+        code: cleanDeptCode,
+        hodJoinCode: codes.hodJoinCode,
+        facultyJoinCode: codes.facultyJoinCode,
+        hodName: d.hodName?.trim() || undefined,
+        hodEmail: d.hodEmail?.trim() || undefined,
         createdAt: new Date().toISOString()
-      };
+      });
       createdDepts.push(newD);
       if (isLiveFirebaseConfigured) {
         try { await setDoc(doc(db, 'departments', deptId), newD); } catch {}
@@ -2468,16 +2843,20 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const createdDivs: Division[] = [];
     for (const div of onboardingData.divisions) {
       const dept = createdDepts.find(d => d.code === div.departmentCode) || createdDepts[0];
-      const divId = `div_${div.departmentCode.toLowerCase()}_${div.yearOfStudy.replace(/\s+/g, '_').toLowerCase()}_${div.name.replace(/\s+/g, '_').toLowerCase()}`;
-      const yrShort = div.yearOfStudy === 'First Year' ? 'FE' : div.yearOfStudy === 'Second Year' ? 'SE' : div.yearOfStudy === 'Third Year' ? 'TE' : 'BE';
-      const divLetter = div.name.replace(/Division\s*/i, '').trim() || 'A';
-      const divCode = `${div.departmentCode.toUpperCase()}-${yrShort}-${divLetter.toUpperCase()}`;
-      const newDiv: Division = {
+      const divKey = `${div.departmentCode.toLowerCase()}_${div.yearOfStudy.replace(/\s+/g, '_').toLowerCase()}_${div.name.replace(/\s+/g, '_').toLowerCase()}`;
+      const divId = targetOrgId === 'org_apex_tech' ? `div_${divKey}` : `${orgSlug}_div_${divKey}`;
+      const divCode = buildDivisionJoinCode({
+        organizationCode: targetOrgCode,
+        departmentCode: div.departmentCode,
+        yearOfStudy: div.yearOfStudy,
+        divisionName: div.name
+      });
+      const newDiv = stripUndefined<Division>({
         id: divId,
         divisionCode: divCode,
-        organizationId: userOrgId,
-        organizationCode: userOrgCode || updatedOrg.code || 'APEX101',
-        departmentId: dept ? dept.id : 'dept_general',
+        organizationId: targetOrgId,
+        organizationCode: targetOrgCode,
+        departmentId: dept ? dept.id : `${orgSlug}_dept_general`,
         departmentCode: div.departmentCode,
         departmentName: dept ? dept.name : 'Engineering',
         yearOfStudy: div.yearOfStudy,
@@ -2487,7 +2866,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         roomNumber: div.roomNumber || 'Room 101',
         studentCount: onboardingData.students.filter(s => s.departmentCode === div.departmentCode && s.yearOfStudy === div.yearOfStudy && s.divisionName === div.name).length,
         createdAt: new Date().toISOString()
-      };
+      });
       createdDivs.push(newDiv);
       if (isLiveFirebaseConfigured) {
         try { await setDoc(doc(db, 'divisions', divId), newDiv); } catch {}
@@ -2499,7 +2878,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     for (const f of onboardingData.faculty) {
       const dept = createdDepts.find(d => d.code === f.departmentCode) || createdDepts[0];
       const facultyUid = `faculty_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const profile: UserProfile = {
+      const profile = stripUndefined<UserProfile>({
         uid: facultyUid,
         fullName: f.fullName,
         email: f.email,
@@ -2507,12 +2886,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         facultyId: f.facultyId,
         department: dept ? dept.name : 'General',
         departmentId: dept ? dept.id : undefined,
-        organizationId: userOrgId,
-        organizationCode: userOrgCode || updatedOrg.code || 'APEX101',
+        organizationId: targetOrgId,
+        organizationCode: targetOrgCode,
         organizationName: updatedOrg.name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
-      };
+      });
       newFacultyUsers.push(profile);
       if (isLiveFirebaseConfigured) {
         try { await setDoc(doc(db, 'users', facultyUid), profile); } catch {}
@@ -2524,7 +2903,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const dept = createdDepts.find(d => d.code === s.departmentCode) || createdDepts[0];
       const div = createdDivs.find(d => d.departmentCode === s.departmentCode && d.yearOfStudy === s.yearOfStudy && d.name === s.divisionName);
       const studentUid = `student_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const profile: UserProfile = {
+      const profile = stripUndefined<UserProfile>({
         uid: studentUid,
         fullName: s.fullName,
         email: s.email,
@@ -2537,12 +2916,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         divisionId: div ? div.id : undefined,
         divisionName: s.divisionName,
         academicYear: updatedOrg.currentAcademicYear || '2026–27',
-        organizationId: userOrgId,
-        organizationCode: userOrgCode || updatedOrg.code || 'APEX101',
+        organizationId: targetOrgId,
+        organizationCode: targetOrgCode,
         organizationName: updatedOrg.name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
-      };
+      });
       newStudentUsers.push(profile);
       if (isLiveFirebaseConfigured) {
         try { await setDoc(doc(db, 'users', studentUid), profile); } catch {}
@@ -2833,9 +3212,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
   const scopedTimetable = timetable.filter(t => isOrgMatch(t.organizationId, t.organizationCode));
   const scopedUsers = organizationUsers.filter(u => isOrgMatch(u.organizationId, u.organizationCode));
-  const scopedDepartments = departments.filter(d => isOrgMatch(d.organizationId, d.organizationCode));
+  // Before login (!currentUser), expose all departments & divisions so /login can auto-align ANY institute's Class/Dept Join Code
+  const scopedDepartments = currentUser
+    ? departments.filter(d => isOrgMatch(d.organizationId, d.organizationCode))
+    : departments;
   const scopedDepartmentIds = new Set(scopedDepartments.map(d => d.id));
-  const scopedDivisions = divisions.filter(div => isOrgMatch(div.organizationId, div.organizationCode) || scopedDepartmentIds.has(div.departmentId));
+  const scopedDivisions = currentUser
+    ? divisions.filter(div => isOrgMatch(div.organizationId, div.organizationCode) || scopedDepartmentIds.has(div.departmentId))
+    : divisions;
   const scopedDivisionIds = new Set(scopedDivisions.map(d => d.id));
   const scopedAllocations = subjectAllocations.filter(a => 
     isOrgMatch(a.organizationId, a.organizationCode) || 
@@ -2845,6 +3229,677 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const scopedDeviceRequests = deviceChangeRequests.filter(r => 
     isOrgMatch(r.organizationId, r.organizationCode) || !r.organizationId
   );
+  const scopedLeaveOdRequests = leaveOdRequests.filter(r =>
+    isOrgMatch(r.organizationId, r.organizationCode) || !r.organizationId
+  );
+  const scopedCounselingLogs = gfmCounselingLogs.filter(l =>
+    isOrgMatch(l.organizationId, l.organizationCode) || !l.organizationId
+  );
+  const scopedAgentActions = agentActionQueue.filter(a =>
+    isOrgMatch(a.organizationId, a.organizationCode) || !a.organizationId
+  );
+  const scopedOutreachDispatches = outreachDispatches.filter(d =>
+    isOrgMatch(d.organizationId, d.organizationCode) || !d.organizationId
+  );
+
+  // =========================================================================
+  // GFM (Guardian Faculty Member) & Agentic AI Workflows
+  // =========================================================================
+
+  const submitLeaveOdRequest = async (data: {
+    category: LeaveOdRequest['category'];
+    fromDate: string;
+    toDate: string;
+    reason: string;
+    proofSummary?: string;
+  }): Promise<{ success: boolean; message: string; request?: LeaveOdRequest }> => {
+    if (!currentUser) {
+      return { success: false, message: 'You must be logged in to submit a leave or OD request.' };
+    }
+
+    const evaluation = evaluateLeaveOdRequest({
+      studentUid: currentUser.uid,
+      divisionId: currentUser.divisionId,
+      fromDate: data.fromDate,
+      toDate: data.toDate,
+      category: data.category,
+      proofSummary: data.proofSummary,
+      timetable: scopedTimetable,
+      existingLeaves: scopedLeaveOdRequests
+    });
+
+    const reqId = `leave_${Date.now()}`;
+    const newReq = stripUndefined<LeaveOdRequest>({
+      id: reqId,
+      organizationId: currentUser.organizationId || 'org_apex_tech',
+      organizationCode: currentUser.organizationCode || 'APEX101',
+      studentUid: currentUser.uid,
+      studentName: currentUser.fullName,
+      studentRollNo: currentUser.studentId || currentUser.rollNo || 'N/A',
+      studentEmail: currentUser.email,
+      department: currentUser.department,
+      departmentId: currentUser.departmentId,
+      divisionId: currentUser.divisionId,
+      divisionName: currentUser.divisionName,
+      category: data.category,
+      fromDate: data.fromDate,
+      toDate: data.toDate,
+      reason: data.reason.trim(),
+      proofSummary: data.proofSummary?.trim() || undefined,
+      affectedSlotIds: evaluation.affectedSlotIds,
+      affectedLectureCount: evaluation.affectedLectureCount,
+      credibilityScore: evaluation.credibilityScore,
+      credibilityNotes: evaluation.credibilityNotes,
+      status: 'pending',
+      requestedAt: new Date().toISOString()
+    });
+
+    setLeaveOdRequests(prev => {
+      const next = [newReq, ...prev.filter(r => r.id !== reqId)];
+      try { localStorage.setItem('smartattend_leave_od_requests', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await setDoc(doc(db, 'leaveOdRequests', reqId), newReq);
+      } catch (err) {
+        console.warn('Firestore submitLeaveOdRequest error:', err);
+      }
+    }
+
+    return {
+      success: true,
+      message: `Request submitted (${evaluation.affectedLectureCount} lecture slot(s) analyzed).`,
+      request: newReq
+    };
+  };
+
+  const reviewLeaveOdRequest = async (
+    requestId: string,
+    decision: 'approved' | 'rejected',
+    teacherId: string,
+    teacherName: string,
+    reviewerNotes?: string
+  ): Promise<void> => {
+    const req = leaveOdRequests.find(r => r.id === requestId);
+    if (!req) return;
+
+    const reviewedAt = new Date().toISOString();
+    const updates = stripUndefined({
+      status: decision,
+      reviewedByTeacherId: teacherId,
+      reviewedByTeacherName: teacherName,
+      reviewedAt,
+      reviewerNotes: reviewerNotes?.trim() || undefined
+    });
+
+    setLeaveOdRequests(prev => {
+      const next = prev.map(r => (r.id === requestId ? { ...r, ...updates } : r));
+      try { localStorage.setItem('smartattend_leave_od_requests', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'leaveOdRequests', requestId), updates);
+      } catch (err) {
+        console.warn('Firestore reviewLeaveOdRequest error:', err);
+      }
+    }
+
+    // If approved, automatically excuse any attendance records / conducted sessions in the date range
+    if (decision === 'approved') {
+      const matchingSessions = scopedSessions.filter(s => {
+        const sDate = (s.lectureDate || s.startedAt || '').slice(0, 10);
+        if (!sDate || sDate < req.fromDate || sDate > req.toDate) return false;
+        const matchesSlot = req.affectedSlotIds?.length && s.timetableSlotId && req.affectedSlotIds.includes(s.timetableSlotId);
+        const matchesDiv = req.divisionId && s.divisionId === req.divisionId;
+        return Boolean(matchesSlot || matchesDiv);
+      });
+
+      const updatedRecords: AttendanceRecord[] = [...attendanceRecords];
+      for (const sess of matchingSessions) {
+        const existingIdx = updatedRecords.findIndex(
+          r => r.sessionId === sess.id && r.studentUid === req.studentUid
+        );
+        if (existingIdx >= 0) {
+          if (updatedRecords[existingIdx].status === 'absent') {
+            updatedRecords[existingIdx] = { ...updatedRecords[existingIdx], status: 'excused' };
+            if (isLiveFirebaseConfigured) {
+              try {
+                await updateDoc(doc(db, 'attendanceRecords', updatedRecords[existingIdx].id), { status: 'excused' });
+              } catch {}
+            }
+          }
+        } else {
+          const recId = `session_${sess.id}_student_${req.studentUid}`;
+          const excusedRec = stripUndefined<AttendanceRecord>({
+            id: recId,
+            organizationId: req.organizationId || userOrgId,
+            organizationCode: req.organizationCode || userOrgCode,
+            sessionId: sess.id,
+            courseId: sess.courseId,
+            studentUid: req.studentUid,
+            studentName: req.studentName,
+            studentRollNo: req.studentRollNo,
+            markedAt: reviewedAt,
+            status: 'excused',
+            source: 'manual_teacher',
+            verified: true
+          });
+          updatedRecords.unshift(excusedRec);
+          if (isLiveFirebaseConfigured) {
+            try {
+              await setDoc(doc(db, 'attendanceRecords', recId), excusedRec);
+            } catch {}
+          }
+        }
+      }
+
+      if (matchingSessions.length > 0) {
+        setAttendanceRecords(updatedRecords);
+        try { localStorage.setItem('smartattend_attendance_records', JSON.stringify(updatedRecords)); } catch {}
+      }
+    }
+  };
+
+  const addGfmCounselingLog = async (
+    log: Omit<GfmCounselingLog, 'id' | 'createdAt'>
+  ): Promise<GfmCounselingLog> => {
+    const logId = `counsel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const newLog = stripUndefined<GfmCounselingLog>({
+      ...log,
+      id: logId,
+      organizationId: log.organizationId || currentUser?.organizationId || 'org_apex_tech',
+      organizationCode: log.organizationCode || currentUser?.organizationCode || 'APEX101',
+      createdAt: new Date().toISOString()
+    });
+
+    setGfmCounselingLogs(prev => {
+      const next = [newLog, ...prev.filter(l => l.id !== logId)];
+      try { localStorage.setItem('smartattend_gfm_counseling_logs', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await setDoc(doc(db, 'gfmCounselingLogs', logId), newLog);
+      } catch (err) {
+        console.warn('Firestore addGfmCounselingLog error:', err);
+      }
+    }
+
+    return newLog;
+  };
+
+  const updateGfmCounselingLog = async (
+    logId: string,
+    updates: Partial<GfmCounselingLog>
+  ): Promise<void> => {
+    const cleanUpdates = stripUndefined({ ...updates, updatedAt: new Date().toISOString() });
+    setGfmCounselingLogs(prev => {
+      const next = prev.map(l => (l.id === logId ? { ...l, ...cleanUpdates } : l));
+      try { localStorage.setItem('smartattend_gfm_counseling_logs', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'gfmCounselingLogs', logId), cleanUpdates);
+      } catch (err) {
+        console.warn('Firestore updateGfmCounselingLog error:', err);
+      }
+    }
+  };
+
+  const persistProposedAgentActions = async (
+    candidates: Omit<AgentActionItem, 'id' | 'createdAt' | 'status'>[]
+  ): Promise<AgentActionItem[]> => {
+    if (candidates.length === 0) return [];
+    const now = Date.now();
+    const createdActions: AgentActionItem[] = candidates.map((candidate, idx) =>
+      stripUndefined<AgentActionItem>({
+        ...candidate,
+        id: `gfm_act_${now}_${idx}`,
+        organizationId: userOrgId,
+        organizationCode: userOrgCode || 'APEX101',
+        status: 'pending_approval',
+        createdAt: new Date(now + idx).toISOString()
+      })
+    );
+
+    setAgentActionQueue(prev => {
+      const next = [...createdActions, ...prev];
+      try { localStorage.setItem('smartattend_agent_action_queue', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      for (const item of createdActions) {
+        try {
+          await setDoc(doc(db, 'agentActionQueue', item.id), item);
+        } catch (err) {
+          console.warn('Firestore agentActionQueue setDoc notice:', err);
+        }
+      }
+    }
+    return createdActions;
+  };
+
+  const runGfmAgentScan = async (
+    teacherUid?: string,
+    teacherName?: string
+  ): Promise<GfmMorningDigest> => {
+    const targetUid = teacherUid || currentUser?.uid || 'teacher_prof_sharma';
+    const targetName = teacherName || currentUser?.fullName || 'Dr. Alok Sharma';
+
+    const digest = generateMorningGfmDigest({
+      teacherUid: targetUid,
+      teacherName: targetName,
+      divisions: scopedDivisions,
+      organizationUsers: scopedUsers,
+      courses: scopedCourses,
+      enrollments: scopedEnrollments,
+      sessions: scopedSessions,
+      attendanceRecords: scopedAttendanceRecords,
+      timetable: scopedTimetable,
+      dayConfigs,
+      deviceChangeRequests: scopedDeviceRequests,
+      leaveOdRequests: scopedLeaveOdRequests,
+      counselingLogs: scopedCounselingLogs,
+      existingActions: scopedAgentActions
+    });
+
+    await persistProposedAgentActions(digest.proposedActions);
+
+    return digest;
+  };
+
+  const askSahayakGfmAgent = async (
+    prompt: string,
+    teacherUid?: string,
+    teacherName?: string
+  ): Promise<SahayakAgentResponse> => {
+    const targetUid = teacherUid || currentUser?.uid || 'teacher_prof_sharma';
+    const targetName = teacherName || currentUser?.fullName || 'Dr. Alok Sharma';
+
+    const response = await runSahayakAgentPrompt(prompt, {
+      teacherUid: targetUid,
+      teacherName: targetName,
+      divisions: scopedDivisions,
+      organizationUsers: scopedUsers,
+      courses: scopedCourses,
+      enrollments: scopedEnrollments,
+      sessions: scopedSessions,
+      attendanceRecords: scopedAttendanceRecords,
+      timetable: scopedTimetable,
+      dayConfigs,
+      deviceChangeRequests: scopedDeviceRequests,
+      leaveOdRequests: scopedLeaveOdRequests,
+      counselingLogs: scopedCounselingLogs,
+      existingActions: scopedAgentActions
+    });
+
+    await persistProposedAgentActions(response.queuedActions);
+
+    return response;
+  };
+
+  const claimGfmStudentBatch = async (
+    divisionId: string,
+    count: number,
+    teacherUid?: string,
+    teacherName?: string
+  ): Promise<{ claimedCount: number; claimedStudents: UserProfile[]; message: string }> => {
+    const targetUid = teacherUid || currentUser?.uid;
+    const targetName = teacherName || currentUser?.fullName || 'Faculty Mentor';
+    if (!targetUid) {
+      throw new Error('You must be signed in to claim a GFM student batch.');
+    }
+
+    const targetDiv = divisions.find(d => d.id === divisionId);
+    if (!targetDiv) {
+      throw new Error('Selected division not found.');
+    }
+
+    const requestedCount = Math.max(0, Math.floor(count));
+    if (requestedCount <= 0) {
+      throw new Error('Please choose at least 1 student to pull into your GFM batch.');
+    }
+
+    const available = scopedUsers
+      .filter(
+        u =>
+          u.role === 'student' &&
+          !u.gfmTeacherId &&
+          (u.divisionId === targetDiv.id ||
+            (u.department === targetDiv.departmentName &&
+              u.divisionName === targetDiv.name &&
+              u.yearOfStudy === targetDiv.yearOfStudy))
+      )
+      .sort((a, b) =>
+        (a.studentId || a.rollNo || a.fullName).localeCompare(b.studentId || b.rollNo || b.fullName)
+      );
+
+    if (available.length === 0) {
+      return {
+        claimedCount: 0,
+        claimedStudents: [],
+        message: `No unassigned students left in ${targetDiv.departmentName} - ${targetDiv.name}.`
+      };
+    }
+
+    const selected = available.slice(0, requestedCount);
+    const selectedUids = new Set(selected.map(s => s.uid));
+    const assignedAt = new Date().toISOString();
+
+    const nextAllUsers = organizationUsers.map(u =>
+      selectedUids.has(u.uid)
+        ? {
+            ...u,
+            gfmTeacherId: targetUid,
+            gfmTeacherName: targetName,
+            gfmAssignedAt: assignedAt,
+            updatedAt: assignedAt
+          }
+        : u
+    );
+
+    setOrganizationUsers(nextAllUsers);
+    try {
+      localStorage.setItem('smartattend_all_users', JSON.stringify(nextAllUsers));
+    } catch {}
+
+    if (isLiveFirebaseConfigured) {
+      for (const stu of selected) {
+        try {
+          await updateDoc(doc(db, 'users', stu.uid), {
+            gfmTeacherId: targetUid,
+            gfmTeacherName: targetName,
+            gfmAssignedAt: assignedAt,
+            updatedAt: assignedAt
+          });
+        } catch (err) {
+          console.warn('Firestore claimGfmStudentBatch notice:', err);
+        }
+      }
+    }
+
+    // Activate GFM Agent immediately on the newly claimed student batch
+    const nextScopedUsers = nextAllUsers.filter(u => isOrgMatch(u.organizationId, u.organizationCode));
+    const digest = generateMorningGfmDigest({
+      teacherUid: targetUid,
+      teacherName: targetName,
+      divisions: scopedDivisions,
+      organizationUsers: nextScopedUsers,
+      courses: scopedCourses,
+      enrollments: scopedEnrollments,
+      sessions: scopedSessions,
+      attendanceRecords: scopedAttendanceRecords,
+      timetable: scopedTimetable,
+      dayConfigs,
+      deviceChangeRequests: scopedDeviceRequests,
+      leaveOdRequests: scopedLeaveOdRequests,
+      counselingLogs: scopedCounselingLogs,
+      existingActions: scopedAgentActions
+    });
+    await persistProposedAgentActions(digest.proposedActions);
+
+    const updatedClaimed = nextAllUsers.filter(u => selectedUids.has(u.uid));
+    return {
+      claimedCount: updatedClaimed.length,
+      claimedStudents: updatedClaimed,
+      message: `Pulled ${updatedClaimed.length} student(s) from ${targetDiv.yearOfStudy} (${targetDiv.name}) into your GFM batch and activated Sahayak AI.`
+    };
+  };
+
+  const releaseGfmStudent = async (studentUid: string, teacherUid?: string): Promise<void> => {
+    const callerUid = teacherUid || currentUser?.uid;
+    const isAdminOrHod =
+      currentUser?.role === 'admin' || currentUser?.role === 'dept_admin' || Boolean(currentUser?.isHOD);
+    const targetStudent = organizationUsers.find(u => u.uid === studentUid);
+    if (!targetStudent) return;
+    if (!isAdminOrHod && targetStudent.gfmTeacherId !== callerUid) {
+      throw new Error('Unauthorized: You can only release students from your own GFM batch.');
+    }
+
+    const updatedAt = new Date().toISOString();
+    const nextAllUsers = organizationUsers.map(u => {
+      if (u.uid !== studentUid) return u;
+      return stripUndefined({
+        ...u,
+        gfmTeacherId: undefined,
+        gfmTeacherName: undefined,
+        gfmAssignedAt: undefined,
+        updatedAt
+      });
+    });
+
+    setOrganizationUsers(nextAllUsers);
+    try {
+      localStorage.setItem('smartattend_all_users', JSON.stringify(nextAllUsers));
+    } catch {}
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'users', studentUid), {
+          gfmTeacherId: null,
+          gfmTeacherName: null,
+          gfmAssignedAt: null,
+          updatedAt
+        });
+      } catch (err) {
+        console.warn('Firestore releaseGfmStudent notice:', err);
+      }
+    }
+  };
+
+  const releaseGfmBatch = async (teacherUid?: string): Promise<void> => {
+    const targetUid = teacherUid || currentUser?.uid;
+    if (!targetUid) return;
+
+    const releasedUids = organizationUsers
+      .filter(u => u.role === 'student' && u.gfmTeacherId === targetUid)
+      .map(u => u.uid);
+    if (releasedUids.length === 0) return;
+
+    const releasedSet = new Set(releasedUids);
+    const updatedAt = new Date().toISOString();
+    const nextAllUsers = organizationUsers.map(u => {
+      if (!releasedSet.has(u.uid)) return u;
+      return stripUndefined({
+        ...u,
+        gfmTeacherId: undefined,
+        gfmTeacherName: undefined,
+        gfmAssignedAt: undefined,
+        updatedAt
+      });
+    });
+
+    setOrganizationUsers(nextAllUsers);
+    try {
+      localStorage.setItem('smartattend_all_users', JSON.stringify(nextAllUsers));
+    } catch {}
+
+    if (isLiveFirebaseConfigured) {
+      for (const uid of releasedUids) {
+        try {
+          await updateDoc(doc(db, 'users', uid), {
+            gfmTeacherId: null,
+            gfmTeacherName: null,
+            gfmAssignedAt: null,
+            updatedAt
+          });
+        } catch (err) {
+          console.warn('Firestore releaseGfmBatch notice:', err);
+        }
+      }
+    }
+  };
+
+  const approveAgentAction = async (
+    actionId: string,
+    teacherId: string,
+    teacherName: string,
+    editedDraftPayload?: Partial<AgentActionDraftPayload>
+  ): Promise<void> => {
+    const action = agentActionQueue.find(a => a.id === actionId);
+    if (!action) return;
+
+    const mergedDraft = { ...action.draftPayload, ...(editedDraftPayload || {}) };
+    const reviewedAt = new Date().toISOString();
+    let executionResult = `Approved and executed by ${teacherName} at ${new Date(reviewedAt).toLocaleTimeString()}.`;
+
+    // Execute real workflow side-effects based on actionType
+    if (action.actionType === 'counseling_invite') {
+      const sessionDate = mergedDraft.suggestedDate || reviewedAt.slice(0, 10);
+      await addGfmCounselingLog({
+        organizationId: action.organizationId || userOrgId,
+        organizationCode: action.organizationCode || userOrgCode || 'APEX101',
+        gfmTeacherId: teacherId,
+        gfmTeacherName: teacherName,
+        studentUid: action.targetStudentUid,
+        studentName: action.targetStudentName,
+        studentRollNo: action.targetStudentRollNo,
+        divisionId: action.divisionId,
+        divisionName: action.divisionName,
+        sessionDate,
+        startTime: mergedDraft.suggestedStartTime || '14:00',
+        endTime: mergedDraft.suggestedEndTime || '14:30',
+        issueCategory: mergedDraft.issueCategory || 'attendance_drop',
+        summaryNotes: mergedDraft.messageBody || action.rationale,
+        actionAgreed: 'Scheduled 1-on-1 mentoring review via GFM Agent.',
+        status: 'scheduled',
+        createdByAgent: true
+      });
+      executionResult = `Scheduled 1-on-1 counseling slot on ${sessionDate}${mergedDraft.suggestedStartTime ? ` at ${mergedDraft.suggestedStartTime}` : ''}.`;
+    } else if (action.actionType === 'od_leave_approval' && mergedDraft.leaveRequestId) {
+      await reviewLeaveOdRequest(
+        mergedDraft.leaveRequestId,
+        'approved',
+        teacherId,
+        teacherName,
+        'Approved via GFM Agent Action Queue'
+      );
+      executionResult = 'Approved student Leave/OD request and updated matching attendance logs.';
+    } else if (action.actionType === 'parent_notice' || action.actionType === 'hod_escalation') {
+      const subject =
+        mergedDraft.subject ||
+        (action.actionType === 'hod_escalation'
+          ? `Urgent Attendance Condonation Review — ${action.targetStudentName} (${action.targetStudentRollNo})`
+          : `Attendance Advisory — ${action.targetStudentName} (${action.targetStudentRollNo})`);
+      const messageBody = mergedDraft.messageBody || action.rationale;
+      const recipientLabel =
+        mergedDraft.recipientLabel ||
+        (action.actionType === 'hod_escalation'
+          ? 'Department HOD'
+          : `Parent/Guardian of ${action.targetStudentName}`);
+
+      const delivery = await sendGfmOutreachDispatch({
+        actionId: action.id,
+        actionType: action.actionType,
+        targetStudentUid: action.targetStudentUid,
+        targetStudentName: action.targetStudentName,
+        targetStudentRollNo: action.targetStudentRollNo,
+        recipientLabel,
+        recipientEmail: mergedDraft.recipientEmail,
+        subject,
+        messageBody,
+        teacherId,
+        teacherName
+      });
+
+      const dispatchId = `outreach_${Date.now()}`;
+      const newDispatch = stripUndefined<GfmOutreachDispatch>({
+        id: dispatchId,
+        organizationId: action.organizationId || userOrgId,
+        organizationCode: action.organizationCode || userOrgCode || 'APEX101',
+        actionId: action.id,
+        actionType: action.actionType,
+        targetStudentUid: action.targetStudentUid,
+        targetStudentName: action.targetStudentName,
+        targetStudentRollNo: action.targetStudentRollNo,
+        recipientLabel,
+        recipientEmail: mergedDraft.recipientEmail,
+        subject,
+        messageBody,
+        channel: delivery.channel,
+        deliveryStatus: delivery.deliveryStatus,
+        deliveryNote: delivery.deliveryNote,
+        sentByTeacherId: teacherId,
+        sentByTeacherName: teacherName,
+        sentAt: reviewedAt
+      });
+
+      setOutreachDispatches(prev => {
+        const next = [newDispatch, ...prev.filter(d => d.id !== dispatchId)];
+        try { localStorage.setItem('smartattend_outreach_dispatches', JSON.stringify(next)); } catch {}
+        return next;
+      });
+
+      if (isLiveFirebaseConfigured) {
+        try {
+          await setDoc(doc(db, 'outreachDispatches', dispatchId), newDispatch);
+        } catch (err) {
+          console.warn('Firestore outreachDispatches setDoc notice:', err);
+        }
+      }
+
+      executionResult = delivery.deliveryNote;
+    }
+
+    const updates = stripUndefined({
+      draftPayload: mergedDraft,
+      status: 'executed' as const,
+      executionResult,
+      reviewedAt,
+      reviewedByTeacherId: teacherId,
+      reviewedByTeacherName: teacherName
+    });
+
+    setAgentActionQueue(prev => {
+      const next = prev.map(a => (a.id === actionId ? { ...a, ...updates } : a));
+      try { localStorage.setItem('smartattend_agent_action_queue', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'agentActionQueue', actionId), updates);
+      } catch (err) {
+        console.warn('Firestore approveAgentAction error:', err);
+      }
+    }
+  };
+
+  const dismissAgentAction = async (
+    actionId: string,
+    teacherId: string,
+    teacherName: string
+  ): Promise<void> => {
+    const reviewedAt = new Date().toISOString();
+    const updates = {
+      status: 'dismissed' as const,
+      reviewedAt,
+      reviewedByTeacherId: teacherId,
+      reviewedByTeacherName: teacherName
+    };
+
+    setAgentActionQueue(prev => {
+      const next = prev.map(a => (a.id === actionId ? { ...a, ...updates } : a));
+      try { localStorage.setItem('smartattend_agent_action_queue', JSON.stringify(next)); } catch {}
+      return next;
+    });
+
+    if (isLiveFirebaseConfigured) {
+      try {
+        await updateDoc(doc(db, 'agentActionQueue', actionId), updates);
+      } catch (err) {
+        console.warn('Firestore dismissAgentAction error:', err);
+      }
+    }
+  };
 
   return (
     <DataContext.Provider
@@ -2872,18 +3927,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resumeSession,
         endSession,
         verifyAndRecordAttendance,
-        addTimetableSlot,
-        updateTimetableSlot,
-        saveWeeklyScheduleBatch,
-        deleteTimetableSlot,
-        clearDepartmentSchedule,
-        clearDivisionTimetable,
-        publishDivisionTimetable,
-        unpublishDivisionTimetable,
-        copyDayTimetable,
-        copyDivisionTimetable,
-        checkFacultyAvailability,
-        validateTimetableConflicts,
+        setPublishedTimetableSlots,
         dayConfigs,
         setDayConfig,
         updateAttendanceStatus,
@@ -2907,7 +3951,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         scheduleExtraLecture,
         getSlotConductStatus,
         bulkAddStudentsToDivision,
+        addStudentToDivision,
+        updateClassStudentInfo,
+        removeStudentFromDivision,
         bulkAddFacultyToDepartment,
+        seedDepartmentDemoData,
         completeInstituteOnboarding,
         deviceChangeRequests: scopedDeviceRequests,
         requestDeviceChange,
@@ -2916,7 +3964,22 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resetStudentDevice,
         bindCurrentDevice,
         markManualAttendance,
-        removeManualAttendance
+        removeManualAttendance,
+        leaveOdRequests: scopedLeaveOdRequests,
+        gfmCounselingLogs: scopedCounselingLogs,
+        agentActionQueue: scopedAgentActions,
+        outreachDispatches: scopedOutreachDispatches,
+        submitLeaveOdRequest,
+        reviewLeaveOdRequest,
+        addGfmCounselingLog,
+        updateGfmCounselingLog,
+        runGfmAgentScan,
+        askSahayakGfmAgent,
+        claimGfmStudentBatch,
+        releaseGfmStudent,
+        releaseGfmBatch,
+        approveAgentAction,
+        dismissAgentAction
       }}
     >
       {children}

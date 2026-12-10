@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import QRCode from 'qrcode';
 import { 
   BookOpen, 
   Users, 
@@ -27,11 +28,13 @@ import {
   CheckCircle,
   Smartphone,
   ShieldCheck,
-  Copy
+  Copy,
+  Link2
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { DayOfWeek, TimetableSlot } from '../types';
+import { buildDivisionJoinCode } from '../lib/joinCodes';
 
 export const TeacherDashboard: React.FC = () => {
   const navigate = useNavigate();
@@ -129,6 +132,29 @@ export const TeacherDashboard: React.FC = () => {
     );
   }, [divisions, currentUser]);
   const [copiedClassCode, setCopiedClassCode] = useState<string | null>(null);
+  const [joinQrInfo, setJoinQrInfo] = useState<{ code: string; label: string; url: string; qrDataUrl: string } | null>(null);
+
+  const facultyDept = useMemo(() => {
+    return (
+      departments.find(d => d.id === currentUser?.departmentId) ||
+      departments.find(d => d.name === currentUser?.department) ||
+      departments[0]
+    );
+  }, [departments, currentUser?.departmentId, currentUser?.department]);
+
+  const handleOpenJoinQr = async (code: string, label: string) => {
+    const inviteUrl = `${window.location.origin}/login?join=${encodeURIComponent(code)}`;
+    try {
+      const qrDataUrl = await QRCode.toDataURL(inviteUrl, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#0F172A', light: '#FFFFFF' }
+      });
+      setJoinQrInfo({ code, label, url: inviteUrl, qrDataUrl });
+    } catch {
+      setJoinQrInfo({ code, label, url: inviteUrl, qrDataUrl: '' });
+    }
+  };
 
   // Device Change Requests State (Department Teacher Approval)
   const [showDeviceModal, setShowDeviceModal] = useState(false);
@@ -535,8 +561,8 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Official Class Teacher (Mentor) Banner */}
-      {myClassTeacherDivisions.length > 0 && (
+      {/* Official Class Teacher (Mentor) Banner or Quick Student Class Code Generator */}
+      {myClassTeacherDivisions.length > 0 ? (
         <div className="p-4 rounded-xl bg-teal-50 border border-teal-200 shadow-subtle space-y-2.5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -555,36 +581,104 @@ export const TeacherDashboard: React.FC = () => {
                   ))}
                 </div>
                 <p className="text-xs text-navy-600 mt-0.5">
-                  You are designated as the Class Teacher. Share your class join code with students to build your division roster.
+                  You are designated as the Class Teacher. Share your Student Class Code below to enroll students into this division.
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap self-start sm:self-center shrink-0">
               {myClassTeacherDivisions.map(d => {
-                const yrShort = d.yearOfStudy === 'First Year' ? 'FE' : d.yearOfStudy === 'Second Year' ? 'SE' : d.yearOfStudy === 'Third Year' ? 'TE' : 'BE';
-                const divLetter = d.name.replace(/Division\s*/i, '').trim() || 'A';
-                const code = d.divisionCode || `${(d.departmentCode || 'COMP').toUpperCase()}-${yrShort}-${divLetter.toUpperCase()}`;
+                const code = d.divisionCode || buildDivisionJoinCode({
+                  organizationCode: d.organizationCode || currentOrg?.code || currentUser?.organizationCode,
+                  departmentCode: d.departmentCode || 'COMP',
+                  yearOfStudy: d.yearOfStudy,
+                  divisionName: d.name
+                });
                 const isCopied = copiedClassCode === code;
 
                 return (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(code);
-                      setCopiedClassCode(code);
-                      setTimeout(() => setCopiedClassCode(null), 2500);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-surface border border-warm-300 text-navy-800 text-xs font-mono font-bold hover:bg-warm-100 transition-colors flex items-center gap-1.5 shadow-subtle cursor-pointer active:scale-95"
-                    title={`Copy Class Join Code for Students: ${code}`}
-                  >
-                    <Copy className="h-3.5 w-3.5 text-primary" />
-                    <span>{isCopied ? 'Code Copied!' : `Class Code: ${code}`}</span>
-                  </button>
+                  <div key={d.id} className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(code);
+                        setCopiedClassCode(code);
+                        setTimeout(() => setCopiedClassCode(null), 2500);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-surface border border-warm-300 text-navy-800 text-xs font-mono font-bold hover:bg-warm-100 transition-colors flex items-center gap-1.5 shadow-subtle cursor-pointer active:scale-95"
+                      title={`Copy Class Join Code for Students: ${code}`}
+                    >
+                      <Copy className="h-3.5 w-3.5 text-primary" />
+                      <span>{isCopied ? 'Code Copied!' : `Class Code: ${code}`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const inviteUrl = `${window.location.origin}/login?join=${encodeURIComponent(code)}`;
+                        navigator.clipboard.writeText(inviteUrl);
+                        setCopiedClassCode(`${code}_link`);
+                        setTimeout(() => setCopiedClassCode(null), 2500);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-surface border border-warm-300 text-navy-700 text-xs font-semibold hover:bg-warm-100 transition-colors flex items-center gap-1 shadow-subtle"
+                      title="Copy 1-click Auto-Aligned Invite Link for WhatsApp/Classroom"
+                    >
+                      <Link2 className="h-3.5 w-3.5 text-primary" />
+                      <span>{copiedClassCode === `${code}_link` ? 'Link Copied!' : 'Invite Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenJoinQr(code, `${d.departmentName} • ${d.yearOfStudy} (${d.name})`)}
+                      className="px-2.5 py-1.5 rounded-lg bg-surface border border-warm-300 text-navy-700 text-xs font-semibold hover:bg-warm-100 transition-colors flex items-center gap-1 shadow-subtle"
+                      title="Show Class Join QR Poster for Projector"
+                    >
+                      <QrCode className="h-3.5 w-3.5 text-primary" />
+                      <span>Join QR</span>
+                    </button>
+                  </div>
                 );
               })}
+              <Link
+                to="/teacher/students?tab=class"
+                className="px-3.5 py-1.5 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold shadow-subtle inline-flex items-center gap-1.5 transition-all active:scale-95"
+              >
+                <Users className="h-3.5 w-3.5 text-primary" />
+                <span>Manage Class Roster</span>
+              </Link>
+              <Link
+                to="/teacher/gfm"
+                className="px-3.5 py-1.5 rounded-lg bg-primary hover:bg-primary-hover text-white text-xs font-semibold shadow-subtle inline-flex items-center gap-1.5 transition-all active:scale-95"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Open GFM Agentic Hub</span>
+              </Link>
             </div>
+          </div>
+        </div>
+      ) : facultyDept && (
+        <div className="p-4 rounded-xl bg-warm-50 border border-warm-300 shadow-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-navy-600 block">
+              Class Teacher Authority &bull; {facultyDept.name}
+            </span>
+            <p className="text-xs text-navy-600 mt-0.5">
+              You are not yet assigned as Class Teacher for a division. Once your Department HOD assigns you in the HOD Console, Student Class Code controls and Class Roster management (add, edit, remove students) unlock here automatically.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-center flex-wrap">
+            <span className="px-2.5 py-1 rounded-md bg-white border border-warm-300 text-[11px] font-mono text-navy-600">
+              Subject Faculty Mode
+            </span>
+            <Link
+              to="/teacher/gfm"
+              className="px-3.5 py-1.5 rounded-lg bg-primary hover:bg-primary-hover text-white text-xs font-semibold shadow-subtle inline-flex items-center gap-1.5 transition-all active:scale-95"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>
+                {organizationUsers.some(u => u.role === 'student' && u.gfmTeacherId === currentUser?.uid)
+                  ? 'Open GFM Mentor Hub'
+                  : 'Pull GFM Batch →'}
+              </span>
+            </Link>
           </div>
         </div>
       )}
@@ -1757,6 +1851,65 @@ export const TeacherDashboard: React.FC = () => {
                 className="px-4 py-2 rounded-lg bg-surface border border-warm-300 hover:bg-warm-100 text-navy-800 text-xs font-semibold"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Class Join QR Poster Modal (Auto-Aligned Student Onboarding) */}
+      {joinQrInfo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-navy-950/60 backdrop-blur-sm">
+          <div className="bg-surface rounded-2xl border border-warm-300 shadow-elevated w-full max-w-sm p-6 text-center space-y-4">
+            <div className="flex items-center justify-between border-b border-warm-200 pb-3 text-left">
+              <div>
+                <span className="text-[10px] font-mono uppercase text-primary font-bold">
+                  1-Scan Student Alignment
+                </span>
+                <h3 className="text-sm font-bold text-navy-900">{joinQrInfo.label}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setJoinQrInfo(null)}
+                className="p-1.5 rounded-lg text-navy-400 hover:text-navy-700 hover:bg-warm-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {joinQrInfo.qrDataUrl && (
+              <div className="p-3 bg-white border border-warm-300 rounded-xl inline-block shadow-subtle">
+                <img src={joinQrInfo.qrDataUrl} alt="Class Join QR" className="w-48 h-48 mx-auto" />
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="text-xs font-mono font-bold text-navy-900 bg-warm-100 py-1.5 px-3 rounded border border-warm-300 inline-block">
+                Code: {joinQrInfo.code}
+              </div>
+              <p className="text-[11px] text-navy-600">
+                Students scan this QR or open the invite link to register directly into your division with zero department dropdowns.
+              </p>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(joinQrInfo.url);
+                  setCopiedClassCode(`${joinQrInfo.code}_modal`);
+                  setTimeout(() => setCopiedClassCode(null), 2000);
+                }}
+                className="flex-1 py-2 rounded-lg bg-primary hover:bg-primary-hover text-white text-xs font-semibold"
+              >
+                {copiedClassCode === `${joinQrInfo.code}_modal` ? 'Link Copied!' : 'Copy Invite Link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setJoinQrInfo(null)}
+                className="px-4 py-2 rounded-lg border border-warm-300 text-navy-800 text-xs font-semibold hover:bg-warm-100"
+              >
+                Done
               </button>
             </div>
           </div>

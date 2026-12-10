@@ -71,5 +71,25 @@ service cloud.firestore {
     match /deviceChangeRequests/{requestId} {
       allow read, write: if true;
     }
+
+    // 13. GFM Leave & On-Duty (OD) Requests Collection
+    match /leaveOdRequests/{requestId} {
+      allow read, write: if true;
+    }
+
+    // 14. GFM Counseling & Mentoring Logs Collection
+    match /gfmCounselingLogs/{logId} {
+      allow read, write: if true;
+    }
+
+    // 15. GFM Agent Action Queue (Human-in-the-Loop Approvals)
+    match /agentActionQueue/{actionId} {
+      allow read, write: if true;
+    }
+
+    // 16. GFM Parent & HOD Outreach Dispatches Audit Log
+    match /outreachDispatches/{dispatchId} {
+      allow read, write: if true;
+    }
   }
 }

@@ -16,9 +16,12 @@ import {
   CheckCircle2, 
   Radio, 
   BarChart3, 
-  TrendingUp 
+  TrendingUp,
+  Link2,
+  Key
 } from 'lucide-react';
 import { LectureConductStatus, DayOfWeek } from '../../types';
+import { buildDepartmentJoinCodes, getDepartmentCodes } from '../../lib/joinCodes';
 
 export const AdminDashboard: React.FC = () => {
   const { currentUser, currentOrg } = useAuth();
@@ -77,6 +80,13 @@ export const AdminDashboard: React.FC = () => {
 
   // Copy code feedback
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedInviteKey, setCopiedInviteKey] = useState<string | null>(null);
+
+  const handleCopyInvite = (val: string) => {
+    navigator.clipboard.writeText(val);
+    setCopiedInviteKey(val);
+    setTimeout(() => setCopiedInviteKey(null), 2000);
+  };
 
   const orgName = currentOrg?.name || currentUser?.organizationName || 'Apex Institute of Technology';
   const orgCode = currentOrg?.code || currentUser?.organizationCode || 'APEX101';
@@ -86,6 +96,9 @@ export const AdminDashboard: React.FC = () => {
     if (registeredDepts && registeredDepts.length > 0) {
       return registeredDepts;
     }
+    if (currentOrg?.onboardingCompleted) {
+      return [];
+    }
     const orgDepts = currentOrg?.departments || [
       'Computer Engineering',
       'Information Technology',
@@ -93,13 +106,18 @@ export const AdminDashboard: React.FC = () => {
       'Mechanical Engineering',
       'Civil Engineering'
     ];
-    return orgDepts.map((d, i) => ({
-      id: `dept_${i + 1}`,
-      name: d,
-      code: d.slice(0, 4).toUpperCase(),
-      createdAt: new Date().toISOString()
-    }));
-  }, [registeredDepts, currentOrg]);
+    return orgDepts.map((d, i) => {
+      const code = d.slice(0, 4).toUpperCase();
+      return {
+        id: `dept_${i + 1}`,
+        name: d,
+        code,
+        organizationCode: orgCode,
+        ...buildDepartmentJoinCodes(orgCode, code),
+        createdAt: new Date().toISOString()
+      };
+    });
+  }, [registeredDepts, currentOrg, orgCode]);
 
   const facultyMembers = organizationUsers.filter(u => u.role === 'teacher' || u.role === 'dept_admin' || u.role === 'admin');
   const studentMembers = organizationUsers.filter(u => u.role === 'student');
@@ -119,13 +137,18 @@ export const AdminDashboard: React.FC = () => {
     setAddingDept(true);
     setDeptFeedback(null);
     try {
+      const cleanDeptCode = newDeptCode.trim().toUpperCase();
       await addDepartmentHierarchy({
         name: newDeptName.trim(),
-        code: newDeptCode.trim().toUpperCase(),
+        code: cleanDeptCode,
         organizationId: currentOrg?.id || currentUser?.organizationId || 'org_apex_tech',
-        organizationCode: currentOrg?.code || currentUser?.organizationCode || 'APEX101'
+        organizationCode: orgCode
       });
-      setDeptFeedback({ type: 'success', message: `Department "${newDeptName}" (${newDeptCode.toUpperCase()}) successfully created!` });
+      const { hodJoinCode, facultyJoinCode } = buildDepartmentJoinCodes(orgCode, cleanDeptCode);
+      setDeptFeedback({
+        type: 'success',
+        message: `Department "${newDeptName}" (${cleanDeptCode}) created! HOD Code: ${hodJoinCode} · Faculty Code: ${facultyJoinCode}`
+      });
       setNewDeptName('');
       setNewDeptCode('');
     } catch (err: any) {
@@ -758,7 +781,15 @@ export const AdminDashboard: React.FC = () => {
             </div>
 
             <p className="text-xs text-navy-600 leading-relaxed">
-              Provide code <strong className="font-mono text-navy-900">{orgCode}</strong> to department HODs, faculty, and students during registration to attach them directly to {orgName}.
+              Institute code <strong className="font-mono text-navy-900">{orgCode}</strong> anchors all departments in {orgName}. To invite an <strong>HOD</strong> or <strong>Faculty</strong> member with the exact right permissions, share their department-specific <code>-HOD</code> or <code>-FAC</code> code from the{' '}
+              <button
+                type="button"
+                onClick={() => setActiveTab('departments')}
+                className="font-semibold text-primary hover:underline"
+              >
+                Departments &amp; HODs
+              </button>{' '}
+              tab.
             </p>
           </div>
         </div>
@@ -928,10 +959,76 @@ export const AdminDashboard: React.FC = () => {
                       </div>
                     ) : (
                       <div className="text-xs text-amber-700 font-medium">
-                        ⚠️ No HOD appointed yet. Appoint a faculty member to manage department operations.
+                        ⚠️ No HOD appointed yet. Share the HOD Access Code below or appoint joined faculty.
                       </div>
                     )}
                   </div>
+
+                  {/* Role-Based Invite Codes (HOD vs Faculty) */}
+                  {(() => {
+                    const { hodJoinCode, facultyJoinCode } = getDepartmentCodes(dept, orgCode);
+                    const hodLink = `${window.location.origin}/login?join=${encodeURIComponent(hodJoinCode)}`;
+                    const facLink = `${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}`;
+                    return (
+                      <div className="p-3 rounded-lg bg-warm-50/70 border border-warm-200 space-y-2">
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono text-navy-500 font-bold uppercase tracking-wider">
+                          <Key className="h-3 w-3 text-primary" />
+                          <span>Department Join Codes</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="p-2 rounded bg-amber-50/70 border border-amber-200 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-[9px] font-bold uppercase text-amber-900 block">HOD Code (Dept Admin)</span>
+                              <span className="font-mono text-[11px] font-bold text-navy-900 truncate block">{hodJoinCode}</span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyInvite(hodJoinCode)}
+                                className="px-1.5 py-1 rounded bg-white border border-amber-200 hover:bg-amber-100 text-[10px] font-semibold text-navy-800 flex items-center gap-0.5"
+                                title="Copy HOD code"
+                              >
+                                {copiedInviteKey === hodJoinCode ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyInvite(hodLink)}
+                                className="px-1.5 py-1 rounded bg-amber-100 border border-amber-300 hover:bg-amber-200 text-[10px] font-semibold text-amber-950 flex items-center gap-0.5"
+                                title="Copy HOD registration link"
+                              >
+                                {copiedInviteKey === hodLink ? <Check className="h-3 w-3 text-emerald-600" /> : <Link2 className="h-3 w-3" />}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="p-2 rounded bg-surface border border-warm-300 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-[9px] font-bold uppercase text-navy-600 block">Faculty Code (Teacher)</span>
+                              <span className="font-mono text-[11px] font-bold text-primary truncate block">{facultyJoinCode}</span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyInvite(facultyJoinCode)}
+                                className="px-1.5 py-1 rounded bg-warm-100 border border-warm-300 hover:bg-warm-200 text-[10px] font-semibold text-navy-800 flex items-center gap-0.5"
+                                title="Copy Faculty code"
+                              >
+                                {copiedInviteKey === facultyJoinCode ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyInvite(facLink)}
+                                className="px-1.5 py-1 rounded bg-teal-50 border border-teal-200 hover:bg-teal-100 text-[10px] font-semibold text-teal-800 flex items-center gap-0.5"
+                                title="Copy Faculty registration link"
+                              >
+                                {copiedInviteKey === facLink ? <Check className="h-3 w-3 text-emerald-600" /> : <Link2 className="h-3 w-3" />}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

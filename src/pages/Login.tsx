@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { 
@@ -15,23 +15,38 @@ import {
   Sparkles,
   GitBranch
 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
-import { UserRole, YearOfStudy } from '../types';
+import { useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { UserProfile, UserRole } from '../types';
+import { resolveInviteCode, generateInstituteUserId } from '../lib/joinCodes';
 
 export const Login: React.FC = () => {
   const { 
     loginAsDemoUser, 
     loginWithEmail, 
     registerUser, 
-    createOrganizationAndRegisterAdmin, 
-    isLiveFirebase 
+    createOrganizationAndRegisterAdmin,
+    isLiveFirebase
   } = useAuth();
-  const { divisions, departments } = useData();
+  const { divisions, departments, organizationUsers } = useData();
   
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
-  const [mode, setMode] = useState<'login' | 'join_org' | 'create_org'>('login');
-  const [role, setRole] = useState<'teacher' | 'student'>('student');
+  const initialJoinParam = (searchParams.get('join') || '').trim().toUpperCase();
+  const initialRoleParam = searchParams.get('role') === 'teacher' ? 'staff' : 'student';
+
+  const [mode, setMode] = useState<'login' | 'join_org' | 'create_org'>(() =>
+    initialJoinParam ? 'join_org' : 'login'
+  );
+  const [joinTab, setJoinTab] = useState<'staff' | 'student'>(() => {
+    if (initialJoinParam) {
+      const resolved = resolveInviteCode(initialJoinParam, departments, divisions);
+      if (resolved?.kind === 'hod' || resolved?.kind === 'faculty') return 'staff';
+      if (resolved?.kind === 'student') return 'student';
+      if (initialJoinParam.endsWith('-HOD') || initialJoinParam.endsWith('-FAC')) return 'staff';
+    }
+    return initialRoleParam;
+  });
 
   // Form Fields
   const [email, setEmail] = useState('');
@@ -40,17 +55,13 @@ export const Login: React.FC = () => {
   const [department, setDepartment] = useState('Computer Engineering');
   const [studentId, setStudentId] = useState('');
   const [rollNo, setRollNo] = useState('');
-  const [yearOfStudy, setYearOfStudy] = useState<YearOfStudy>('Third Year');
-  const [divisionName, setDivisionName] = useState('Division A');
   const [facultyId, setFacultyId] = useState('');
   const [semester, setSemester] = useState('6th Semester');
   
-  // Guided Join Code (Division Code for students, Dept Code for faculty)
-  const [classJoinCode, setClassJoinCode] = useState('');
-  const [showManualClassPicker, setShowManualClassPicker] = useState(false);
+  // Single Invite Code (HOD / Faculty code on Staff tab; Student Class Code on Student tab)
+  const [classJoinCode, setClassJoinCode] = useState(initialJoinParam);
 
-  // Organization Join / Create Fields
-  const [orgCode, setOrgCode] = useState('');
+  // Organization Create Fields
   const [newOrgName, setNewOrgName] = useState('');
   const [newOrgCode, setNewOrgCode] = useState('');
   const [newOrgCity, setNewOrgCity] = useState('');
@@ -58,26 +69,78 @@ export const Login: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Real-time resolution of Division Code for students
-  const matchedDivision = useMemo(() => {
-    if (role !== 'student' || !classJoinCode.trim()) return null;
-    const clean = classJoinCode.trim().toUpperCase();
-    return divisions.find(d => {
-      const yrShort = d.yearOfStudy === 'First Year' ? 'FE' : d.yearOfStudy === 'Second Year' ? 'SE' : d.yearOfStudy === 'Third Year' ? 'TE' : 'BE';
-      const divLetter = d.name.replace(/Division\s*/i, '').trim().toUpperCase() || 'A';
-      const autoCode = `${(d.departmentCode || '').toUpperCase()}-${yrShort}-${divLetter}`;
-      return d.divisionCode?.toUpperCase() === clean || autoCode === clean || d.id.toUpperCase() === clean;
-    });
-  }, [role, classJoinCode, divisions]);
+  const navigateByProfile = (profile?: UserProfile | null, fallbackRole?: UserRole) => {
+    const resolvedRole = profile?.role || fallbackRole;
+    if (resolvedRole === 'admin') {
+      navigate('/admin');
+    } else if (resolvedRole === 'dept_admin' || profile?.isHOD) {
+      navigate('/dept-admin');
+    } else if (resolvedRole === 'teacher') {
+      navigate('/teacher');
+    } else {
+      navigate('/student');
+    }
+  };
 
-  // Real-time resolution of Department Code for faculty
-  const matchedDepartment = useMemo(() => {
-    if (role !== 'teacher' || !classJoinCode.trim()) return null;
-    const clean = classJoinCode.trim().toUpperCase();
-    return departments.find(d => {
-      return d.code?.toUpperCase() === clean || `${orgCode}-${d.code}`.toUpperCase() === clean || (d.name && d.name.toUpperCase().includes(clean));
+  // Real-time strict resolution of invite codes (HOD vs Faculty vs Student Class Code)
+  const resolvedInvite = useMemo(
+    () => resolveInviteCode(classJoinCode, departments, divisions),
+    [classJoinCode, departments, divisions]
+  );
+
+  // Auto-generated unique Institute ID (so no registering user needs to enter an ID manually)
+  const previewInstituteId = useMemo(() => {
+    if (mode === 'create_org') {
+      return generateInstituteUserId({
+        organizationCode: newOrgCode || 'ORG',
+        departmentName: department,
+        role: 'admin',
+        existingUsers: organizationUsers
+      });
+    }
+    if (!resolvedInvite) return '';
+    if (resolvedInvite.kind === 'student') {
+      const orgCode = (resolvedInvite.division.organizationCode || 'APEX101').toUpperCase();
+      return generateInstituteUserId({
+        organizationCode: orgCode,
+        departmentCode: resolvedInvite.division.departmentCode,
+        departmentName: resolvedInvite.division.departmentName,
+        role: 'student',
+        yearOfStudy: resolvedInvite.division.yearOfStudy,
+        existingUsers: organizationUsers.filter(u => (u.organizationCode || '').toUpperCase() === orgCode)
+      });
+    }
+    const orgCode = (resolvedInvite.department.organizationCode || 'APEX101').toUpperCase();
+    return generateInstituteUserId({
+      organizationCode: orgCode,
+      departmentCode: resolvedInvite.department.code,
+      departmentName: resolvedInvite.department.name,
+      role: resolvedInvite.kind === 'hod' ? 'dept_admin' : 'teacher',
+      existingUsers: organizationUsers.filter(u => (u.organizationCode || '').toUpperCase() === orgCode)
     });
-  }, [role, classJoinCode, departments, orgCode]);
+  }, [mode, resolvedInvite, newOrgCode, department, organizationUsers]);
+
+  useEffect(() => {
+    if (!initialJoinParam || !resolvedInvite) return;
+    if (resolvedInvite.kind === 'hod' || resolvedInvite.kind === 'faculty') {
+      setJoinTab('staff');
+    } else if (resolvedInvite.kind === 'student') {
+      setJoinTab('student');
+    }
+  }, [initialJoinParam, resolvedInvite]);
+
+  const availableDepartmentNames = useMemo(() => {
+    const names = Array.from(new Set(departments.map(d => d.name).filter(Boolean)));
+    return names.length > 0
+      ? names
+      : [
+          'Computer Engineering',
+          'Information Technology',
+          'Electronics & Telecommunication',
+          'Mechanical Engineering',
+          'Civil Engineering'
+        ];
+  }, [departments]);
 
   const fillSampleInstitute = () => {
     setNewOrgName('Trinity College of Engineering & Research');
@@ -92,14 +155,12 @@ export const Login: React.FC = () => {
   };
 
   const fillSampleJoinStudent = () => {
-    setOrgCode('APEX101');
-    setRole('student');
-    setClassJoinCode('COMP-TE-A');
+    setJoinTab('student');
+    setClassJoinCode('APEX101-COMP-TE-A');
     setFullName('Rohan Verma');
     setStudentId('22CS088');
     setRollNo('88');
     setSemester('6th Semester');
-    setDepartment('Computer Engineering');
     setEmail('rohan.cs22@college.edu');
     setPassword('Password@123');
     setErrorMsg(null);
@@ -111,49 +172,81 @@ export const Login: React.FC = () => {
     setLoading(true);
 
     if (mode === 'login') {
-      if (isLiveFirebase) {
-        const res = await loginWithEmail(email, password);
-        if (res.success) {
-          navigate(role === 'teacher' ? '/teacher' : '/student');
-        } else {
-          setErrorMsg(res.error || 'Invalid credentials or user not found.');
-        }
+      const res = await loginWithEmail(email, password);
+      if (res.success && res.user) {
+        navigateByProfile(res.user);
       } else {
-        loginAsDemoUser(role);
-        navigate(role === 'teacher' ? '/teacher' : '/student');
+        setErrorMsg(res.error || 'Invalid credentials or user not found.');
       }
     } else if (mode === 'join_org') {
-      // Register Professor or Student joining an existing institute
-      const targetDept = matchedDivision?.departmentName || (matchedDepartment ? matchedDepartment.name : department.trim());
-      const targetDeptId = matchedDivision?.departmentId || matchedDepartment?.id;
-      const targetYear = matchedDivision?.yearOfStudy || yearOfStudy;
-      const targetDiv = matchedDivision?.name || divisionName;
-      const targetDivId = matchedDivision?.id;
-      const targetDivCode = matchedDivision?.divisionCode || classJoinCode.trim().toUpperCase();
+      if (!resolvedInvite) {
+        setErrorMsg(
+          joinTab === 'staff'
+            ? 'Enter a valid HOD Access Code (e.g. ORG-DEPT-HOD) or Faculty Join Code (e.g. ORG-DEPT-FAC) from your institute.'
+            : 'Enter a valid Student Class Code generated by your Faculty or HOD (e.g. APEX101-COMP-TE-A).'
+        );
+        setLoading(false);
+        return;
+      }
 
-      const profileData = {
+      if (joinTab === 'staff' && resolvedInvite.kind === 'student') {
+        setErrorMsg('That is a Student Class Code. Please switch to the "Student (Class Code)" tab.');
+        setLoading(false);
+        return;
+      }
+
+      if (joinTab === 'student' && (resolvedInvite.kind === 'hod' || resolvedInvite.kind === 'faculty')) {
+        setErrorMsg('That is an HOD / Faculty invite code. Please switch to the "Faculty / HOD (Invite Code)" tab.');
+        setLoading(false);
+        return;
+      }
+
+      const isStudentInvite = resolvedInvite.kind === 'student';
+      const isHodInvite = resolvedInvite.kind === 'hod';
+      const assignedRole: UserRole = isStudentInvite ? 'student' : isHodInvite ? 'dept_admin' : 'teacher';
+
+      const targetOrgId = isStudentInvite
+        ? resolvedInvite.division.organizationId
+        : resolvedInvite.department.organizationId;
+      const targetOrgCode = (
+        (isStudentInvite
+          ? resolvedInvite.division.organizationCode
+          : resolvedInvite.department.organizationCode) || 'APEX101'
+      ).toUpperCase();
+      const targetDept = isStudentInvite
+        ? resolvedInvite.division.departmentName
+        : resolvedInvite.department.name;
+      const targetDeptId = isStudentInvite
+        ? resolvedInvite.division.departmentId
+        : resolvedInvite.department.id;
+
+      const profileData: Omit<UserProfile, 'uid' | 'createdAt' | 'updatedAt'> = {
         fullName: fullName.trim(),
         email: email.trim(),
-        role,
+        role: assignedRole,
         department: targetDept,
         ...(targetDeptId ? { departmentId: targetDeptId } : {}),
-        ...(role === 'student' 
-          ? { 
-              studentId: (rollNo || studentId).trim().toUpperCase(), 
-              rollNo: (rollNo || studentId).trim(),
+        ...(targetOrgId ? { organizationId: targetOrgId } : {}),
+        organizationCode: targetOrgCode,
+        isHOD: isHodInvite,
+        ...(isStudentInvite
+          ? {
+              studentId: (rollNo || studentId || previewInstituteId).trim().toUpperCase(),
+              rollNo: (rollNo || studentId || previewInstituteId).trim().toUpperCase(),
               semester,
-              yearOfStudy: targetYear,
-              divisionName: targetDiv,
-              divisionId: targetDivId,
-              divisionCode: targetDivCode
-            } 
-          : { 
-              facultyId: facultyId.trim().toUpperCase() 
+              yearOfStudy: resolvedInvite.division.yearOfStudy,
+              divisionName: resolvedInvite.division.name,
+              divisionId: resolvedInvite.division.id,
+              divisionCode: resolvedInvite.code
+            }
+          : {
+              facultyId: (facultyId || previewInstituteId).trim().toUpperCase()
             })
       };
-      const res = await registerUser(email, password, profileData, orgCode);
+
+      const res = await registerUser(email, password, profileData, targetOrgCode);
       if (res.success) {
-        navigate(role === 'teacher' ? '/teacher' : '/student');
+        navigateByProfile(res.user, assignedRole);
       } else {
         setErrorMsg(res.error || 'Registration failed.');
       }
@@ -167,10 +260,11 @@ export const Login: React.FC = () => {
         password,
         fullName,
         department,
-        facultyId
+        facultyId || previewInstituteId,
+        [department]
       );
       if (res.success) {
-        navigate('/admin');
+        navigateByProfile(res.user, 'admin');
       } else {
         setErrorMsg(res.error || 'Failed to create organization.');
       }
@@ -195,6 +289,15 @@ export const Login: React.FC = () => {
   return (
     <div className="min-h-screen bg-background flex flex-col justify-center py-10 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md text-center space-y-2">
+        <div className="mb-1">
+          <Link 
+            to="/" 
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-navy-500 hover:text-primary transition-colors"
+          >
+            <span>&larr;</span>
+            <span>Return to Product Homepage</span>
+          </Link>
+        </div>
         <div className="h-12 w-12 rounded-lg bg-navy-900 mx-auto flex items-center justify-center text-primary shadow-subtle">
           <QrCode className="h-7 w-7 text-primary" strokeWidth={2.2} />
         </div>
@@ -251,26 +354,33 @@ export const Login: React.FC = () => {
             </button>
           </div>
 
-          {/* Role Tabs for Sign In and Join */}
-          {mode !== 'create_org' && (
+          {/* Sign In Role Notice OR Join Tab Selector */}
+          {mode === 'login' && (
+            <div className="px-3 py-2 rounded-lg bg-warm-50 border border-warm-200 text-[11px] text-navy-600 flex items-center gap-2">
+              <Shield className="h-3.5 w-3.5 text-primary shrink-0" />
+              <span>Sign in with your account email. You will be routed automatically to your Principal, HOD, Faculty, or Student console.</span>
+            </div>
+          )}
+
+          {mode === 'join_org' && (
             <div className="grid grid-cols-2 gap-2 p-1 bg-warm-100 rounded-lg border border-warm-300">
               <button
                 type="button"
-                onClick={() => setRole('student')}
+                onClick={() => { setJoinTab('staff'); setErrorMsg(null); }}
                 className={`py-1.5 text-xs font-semibold rounded-md transition-all ${
-                  role === 'student' ? 'bg-surface text-navy-900 shadow-subtle' : 'text-navy-600 hover:text-navy-900'
+                  joinTab === 'staff' ? 'bg-surface text-navy-900 shadow-subtle' : 'text-navy-600 hover:text-navy-900'
                 }`}
               >
-                Student
+                Faculty / HOD (Invite Code)
               </button>
               <button
                 type="button"
-                onClick={() => setRole('teacher')}
+                onClick={() => { setJoinTab('student'); setErrorMsg(null); }}
                 className={`py-1.5 text-xs font-semibold rounded-md transition-all ${
-                  role === 'teacher' ? 'bg-surface text-navy-900 shadow-subtle' : 'text-navy-600 hover:text-navy-900'
+                  joinTab === 'student' ? 'bg-surface text-navy-900 shadow-subtle' : 'text-navy-600 hover:text-navy-900'
                 }`}
               >
-                Professor / Faculty
+                Student (Class Code)
               </button>
             </div>
           )}
@@ -363,182 +473,182 @@ export const Login: React.FC = () => {
               </div>
             )}
 
-            {/* JOIN EXISTING ORGANIZATION VIA CODE */}
-            {mode === 'join_org' && (
-              <div>
-                <label className="block text-xs font-semibold text-navy-800 mb-1 flex items-center justify-between">
-                  <span>College Organization Code</span>
-                  <button
-                    type="button"
-                    onClick={fillSampleJoinStudent}
-                    className="text-[10px] text-primary hover:underline font-normal"
-                  >
-                    Auto-Fill Sample Student (APEX101)
-                  </button>
-                </label>
-                <div className="relative">
-                  <Building className="absolute left-3 top-2.5 h-3.5 w-3.5 text-navy-400" />
-                  <input
-                    type="text"
-                    required
-                    placeholder="Enter College Code (e.g. APEX101)"
-                    value={orgCode}
-                    onChange={e => setOrgCode(e.target.value.toUpperCase())}
-                    className="w-full pl-9 pr-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase font-bold text-navy-900 focus:outline-none focus:border-primary"
-                  />
+            {/* JOIN WITH INVITE CODE (STRICT CODE VERIFICATION) */}
+            {mode === 'join_org' && joinTab === 'staff' && (
+              <div className="space-y-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-navy-800 mb-1">
+                    HOD or Faculty Invite Code (from Principal / HOD)
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3 top-2.5 h-3.5 w-3.5 text-navy-400" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. ORG-COMP-HOD or ORG-COMP-FAC"
+                      value={classJoinCode}
+                      onChange={e => setClassJoinCode(e.target.value.toUpperCase())}
+                      className="w-full pl-9 pr-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase font-bold text-navy-900 focus:outline-none focus:border-primary shadow-subtle"
+                    />
+                  </div>
                 </div>
+
+                {resolvedInvite?.kind === 'hod' && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-amber-900">
+                      <CheckCircle2 className="h-4 w-4 text-amber-700 shrink-0" />
+                      <span>HOD Access Code Verified: {resolvedInvite.department.name}</span>
+                    </div>
+                    <p className="text-[11px] text-amber-900">
+                      Institute: <strong>{resolvedInvite.department.organizationCode || 'APEX101'}</strong> &bull; Creates a{' '}
+                      <strong>Department HOD</strong> account with Department Admin Console access.
+                    </p>
+                  </div>
+                )}
+
+                {resolvedInvite?.kind === 'faculty' && (
+                  <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-950 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-teal-800">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <span>Faculty Join Code Verified: {resolvedInvite.department.name}</span>
+                    </div>
+                    <p className="text-[11px] text-teal-900">
+                      Institute: <strong>{resolvedInvite.department.organizationCode || 'APEX101'}</strong> &bull; Creates a{' '}
+                      <strong>Faculty</strong> account linked to this department.
+                    </p>
+                  </div>
+                )}
+
+                {resolvedInvite?.kind === 'student' && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+                    <span>This is a Student Class Code.</span>
+                    <button
+                      type="button"
+                      onClick={() => setJoinTab('student')}
+                      className="font-bold underline shrink-0"
+                    >
+                      Switch to Student tab
+                    </button>
+                  </div>
+                )}
+
+                {!resolvedInvite && classJoinCode.trim().length > 0 && (
+                  <p className="text-[11px] text-amber-700">
+                    No matching HOD (<code>-HOD</code>) or Faculty (<code>-FAC</code>) code found. Check the exact code from your Principal or HOD.
+                  </p>
+                )}
               </div>
             )}
 
-            {/* COMMON FIELDS FOR REGISTRATION / CREATION */}
+            {mode === 'join_org' && joinTab === 'student' && (
+              <div className="space-y-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-navy-800 mb-1 flex items-center justify-between">
+                    <span>Student Class Code (generated by Faculty / HOD)</span>
+                    <button
+                      type="button"
+                      onClick={fillSampleJoinStudent}
+                      className="text-[10px] text-primary hover:underline font-normal"
+                    >
+                      Try Sample (APEX101-COMP-TE-A)
+                    </button>
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3 top-2.5 h-3.5 w-3.5 text-navy-400" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. APEX101-COMP-TE-A"
+                      value={classJoinCode}
+                      onChange={e => setClassJoinCode(e.target.value.toUpperCase())}
+                      className="w-full pl-9 pr-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase font-bold text-navy-900 focus:outline-none focus:border-primary shadow-subtle"
+                    />
+                  </div>
+                </div>
+
+                {resolvedInvite?.kind === 'student' && (
+                  <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-950 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-teal-800">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <span>Class Verified: {resolvedInvite.division.departmentName} &bull; {resolvedInvite.division.name}</span>
+                    </div>
+                    <div className="text-[11px] text-teal-900">
+                      Institute: <strong>{resolvedInvite.division.organizationCode || 'APEX101'}</strong> &bull;{' '}
+                      Year: <strong>{resolvedInvite.division.yearOfStudy}</strong> &bull;{' '}
+                      GFM: <strong>{resolvedInvite.division.classTeacherName || 'Pending HOD Assignment'}</strong>
+                    </div>
+                  </div>
+                )}
+
+                {(resolvedInvite?.kind === 'hod' || resolvedInvite?.kind === 'faculty') && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+                    <span>This is an HOD / Faculty invite code.</span>
+                    <button
+                      type="button"
+                      onClick={() => setJoinTab('staff')}
+                      className="font-bold underline shrink-0"
+                    >
+                      Switch to Faculty / HOD tab
+                    </button>
+                  </div>
+                )}
+
+                {!resolvedInvite && (
+                  <p className="text-[11px] text-navy-500">
+                    Student Class Codes are created by your department Faculty or HOD inside the portal after college setup.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* COMMON FIELDS FOR REGISTRATION / CREATION (AUTO-GENERATED UNIQUE ID) */}
             {(mode === 'join_org' || mode === 'create_org') && (
-              <>
+              <div className="space-y-3">
                 <div>
                   <label className="block text-xs font-semibold text-navy-700 mb-1">
-                    {mode === 'create_org' ? 'Faculty Admin Name' : 'Full Name'}
+                    {mode === 'create_org' ? 'Principal / Admin Full Name' : 'Full Name'}
                   </label>
                   <input
                     type="text"
                     required
-                    placeholder={mode === 'create_org' ? 'e.g. Dr. Rajeshwari Kulkarni' : role === 'teacher' ? 'e.g. Dr. Alok Sharma' : 'e.g. Aarav Patel'}
+                    placeholder={mode === 'create_org' ? 'e.g. Dr. R. Kulkarni' : joinTab === 'staff' ? 'e.g. Dr. Alok Sharma' : 'e.g. Aarav Patel'}
                     value={fullName}
                     onChange={e => setFullName(e.target.value)}
                     className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs focus:outline-none focus:border-primary"
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-navy-700 mb-1">
-                      {role === 'teacher' || mode === 'create_org' ? 'Faculty ID' : 'Roll Number / Student ID'}
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder={role === 'teacher' || mode === 'create_org' ? 'FAC-CS-101' : '22CS042'}
-                      value={role === 'teacher' || mode === 'create_org' ? facultyId : rollNo || studentId}
-                      onChange={e => {
-                        if (role === 'teacher' || mode === 'create_org') {
-                          setFacultyId(e.target.value);
-                        } else {
-                          setRollNo(e.target.value);
-                          setStudentId(e.target.value);
-                        }
-                      }}
-                      className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase focus:outline-none focus:border-primary"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-navy-700 mb-1">Department</label>
-                    <select
-                      value={matchedDivision?.departmentName || (matchedDepartment ? matchedDepartment.name : department)}
-                      onChange={e => setDepartment(e.target.value)}
-                      disabled={!!matchedDivision || !!matchedDepartment}
-                      className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs bg-surface text-navy-900 disabled:bg-warm-100"
-                    >
-                      <option value="Computer Engineering">Computer Engineering</option>
-                      <option value="Information Technology">Information Technology</option>
-                      <option value="Electronics & Telecommunication">Electronics & Telecommunication</option>
-                      <option value="Mechanical Engineering">Mechanical Engineering</option>
-                      <option value="Civil Engineering">Civil Engineering</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* GUIDED CLASS / DIVISION JOIN FOR STUDENTS */}
-                {role === 'student' && mode === 'join_org' && (
-                  <div className="space-y-2.5">
+                {previewInstituteId && (
+                  <div className="px-3 py-2 rounded-md bg-warm-50 border border-warm-300 flex items-center justify-between gap-2 text-xs">
                     <div>
-                      <label className="block text-xs font-semibold text-navy-800 mb-1 flex items-center justify-between">
-                        <span>Class / Division Join Code</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowManualClassPicker(!showManualClassPicker)}
-                          className="text-[10px] text-primary hover:underline font-normal"
-                        >
-                          {showManualClassPicker ? 'Hide manual picker' : 'Or select class manually'}
-                        </button>
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. COMP-TE-A (provided by Class Teacher)"
-                        value={classJoinCode}
-                        onChange={e => setClassJoinCode(e.target.value.toUpperCase())}
-                        className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase font-bold text-navy-900 focus:outline-none focus:border-primary shadow-subtle"
-                      />
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-navy-500 block">
+                        Auto-Assigned Unique Institute ID
+                      </span>
+                      <span className="text-[11px] text-navy-600">
+                        Generated automatically for your account (no manual entry needed)
+                      </span>
                     </div>
-
-                    {matchedDivision && (
-                      <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-950 space-y-1">
-                        <div className="flex items-center gap-1.5 font-bold text-teal-800">
-                          <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                          <span>Class Verified: {matchedDivision.departmentName} &bull; {matchedDivision.name}</span>
-                        </div>
-                        <div className="text-[11px] text-teal-900">
-                          Year: <strong>{matchedDivision.yearOfStudy}</strong> &bull; Class Teacher: <strong>{matchedDivision.classTeacherName || 'Assigned by HOD'}</strong>
-                        </div>
-                      </div>
-                    )}
+                    <span className="px-2 py-1 rounded bg-navy-900 text-white font-mono text-[11px] font-bold shrink-0">
+                      {previewInstituteId}
+                    </span>
                   </div>
                 )}
+              </div>
+            )}
 
-                {/* GUIDED DEPARTMENT JOIN FOR FACULTY */}
-                {role === 'teacher' && mode === 'join_org' && (
-                  <div className="space-y-2">
-                    <div>
-                      <label className="block text-xs font-semibold text-navy-800 mb-1">
-                        Department Join Code (from HOD)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. TCOER-COMP or COMP"
-                        value={classJoinCode}
-                        onChange={e => setClassJoinCode(e.target.value.toUpperCase())}
-                        className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs font-mono uppercase font-bold text-navy-900 focus:outline-none focus:border-primary shadow-subtle"
-                      />
-                    </div>
-
-                    {matchedDepartment && (
-                      <div className="p-2.5 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-950 flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                        <span>Department Verified: <strong>{matchedDepartment.name}</strong> (HOD: {matchedDepartment.hodName || 'Assigned'})</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* MANUAL YEAR & DIVISION FALLBACK FOR STUDENTS */}
-                {role === 'student' && mode === 'join_org' && (!matchedDivision || showManualClassPicker) && (
-                  <div className="grid grid-cols-2 gap-3 p-3 rounded-lg bg-warm-50 border border-warm-200">
-                    <div>
-                      <label className="block text-xs font-semibold text-navy-700 mb-1">Academic Year</label>
-                      <select
-                        value={yearOfStudy}
-                        onChange={e => setYearOfStudy(e.target.value as YearOfStudy)}
-                        className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs bg-surface text-navy-900"
-                      >
-                        <option value="First Year">First Year (FE)</option>
-                        <option value="Second Year">Second Year (SE)</option>
-                        <option value="Third Year">Third Year (TE)</option>
-                        <option value="Fourth Year">Fourth Year (BE)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-navy-700 mb-1">Division</label>
-                      <select
-                        value={divisionName}
-                        onChange={e => setDivisionName(e.target.value)}
-                        className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs bg-surface text-navy-900"
-                      >
-                        <option value="Division A">Division A</option>
-                        <option value="Division B">Division B</option>
-                        <option value="Division C">Division C</option>
-                        <option value="Division D">Division D</option>
-                      </select>
-                    </div>
-                  </div>
-                )}
-              </>
+            {mode === 'create_org' && (
+              <div>
+                <label className="block text-xs font-semibold text-navy-700 mb-1">Primary Department</label>
+                <select
+                  value={department}
+                  onChange={e => setDepartment(e.target.value)}
+                  className="w-full px-3 py-2 border border-warm-300 rounded-md text-xs bg-surface text-navy-900"
+                >
+                  {availableDepartmentNames.map(name => (
+                    <option key={name} value={name}>{name}</option>
+                  ))}
+                </select>
+              </div>
             )}
 
             <div>
@@ -573,10 +683,14 @@ export const Login: React.FC = () => {
               {loading 
                 ? 'Processing...' 
                 : mode === 'login' 
-                  ? `Sign In to Portal` 
+                  ? 'Sign In to Portal' 
                   : mode === 'join_org'
-                    ? `Join College as ${role === 'teacher' ? 'Professor' : 'Student'}`
-                    : `Create Institute & Admin Account`
+                    ? joinTab === 'staff'
+                      ? resolvedInvite?.kind === 'hod'
+                        ? 'Create HOD Account & Open Console'
+                        : 'Join Institute as Faculty'
+                      : 'Join Class as Student'
+                    : 'Create Institute & Admin Account'
               }
             </button>
           </form>

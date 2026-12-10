@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { 
@@ -23,10 +23,15 @@ import {
   BarChart3,
   QrCode,
   Sparkles,
-  UserCheck
+  UserCheck,
+  Copy,
+  Check,
+  Link2,
+  Key
 } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { YearOfStudy, SubjectAllocation, DayOfWeek } from '../../types';
+import { buildDivisionJoinCode, getDepartmentCodes } from '../../lib/joinCodes';
 
 export const DepartmentAdminDashboard: React.FC = () => {
   const { currentUser, currentOrg } = useAuth();
@@ -45,8 +50,12 @@ export const DepartmentAdminDashboard: React.FC = () => {
     allocateSubjectToDivision,
     updateSubjectAllocation,
     removeSubjectAllocation,
-    bulkAddStudentsToDivision
+    bulkAddStudentsToDivision,
+    seedDepartmentDemoData
   } = useData();
+
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [seedMessage, setSeedMessage] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<'overview' | 'divisions' | 'allocations' | 'timetable' | 'faculty' | 'attendance'>('overview');
 
@@ -60,17 +69,43 @@ export const DepartmentAdminDashboard: React.FC = () => {
     return matching?.id || departments[0]?.id || 'dept_comp';
   });
 
+  useEffect(() => {
+    if (departments.length === 0) return;
+    const match =
+      departments.find(d => d.id === currentUser?.departmentId) ||
+      departments.find(d => d.name === currentUser?.department);
+    if (match) {
+      setSelectedDeptId(match.id);
+    } else if (!departments.some(d => d.id === selectedDeptId)) {
+      setSelectedDeptId(departments[0].id);
+    }
+  }, [departments, currentUser?.departmentId, currentUser?.department, selectedDeptId]);
+
   const activeDept = useMemo(() => {
     return departments.find(d => d.id === selectedDeptId) || 
       departments.find(d => d.name === userDeptName) || 
       departments[0] || {
         id: 'dept_comp',
-        name: 'Computer Engineering',
-        code: 'COMP',
-        hodName: currentUser?.fullName || 'Dr. Alok Sharma',
-        hodEmail: currentUser?.email || 'alok.sharma@college.edu'
+        name: userDeptName,
+        code: userDeptName.slice(0, 4).toUpperCase(),
+        organizationCode: currentOrg?.code || currentUser?.organizationCode || 'APEX101',
+        hodName: currentUser?.fullName || 'Department HOD',
+        hodEmail: currentUser?.email || ''
       };
-  }, [departments, selectedDeptId, userDeptName, currentUser]);
+  }, [departments, selectedDeptId, userDeptName, currentUser, currentOrg]);
+
+  const [copiedInviteKey, setCopiedInviteKey] = useState<string | null>(null);
+  const handleCopyInvite = (val: string) => {
+    navigator.clipboard.writeText(val);
+    setCopiedInviteKey(val);
+    setTimeout(() => setCopiedInviteKey(null), 2000);
+  };
+
+  const deptOrgCode = currentOrg?.code || currentUser?.organizationCode || activeDept.organizationCode || 'APEX101';
+  const { facultyJoinCode } = useMemo(
+    () => getDepartmentCodes(activeDept, deptOrgCode),
+    [activeDept, deptOrgCode]
+  );
 
   // Scoped Department Data
   const deptFaculty = useMemo(() => {
@@ -125,9 +160,9 @@ export const DepartmentAdminDashboard: React.FC = () => {
   }, [sessions, deptCourses, deptDivisions]);
 
   const deptAttendanceRate = useMemo(() => {
-    if (deptSessions.length === 0) return 86; // sensible baseline
+    if (deptSessions.length === 0) return 0;
     const completedSessions = deptSessions.filter(s => s.status === 'ended' || (s.totalPresent || 0) > 0);
-    if (completedSessions.length === 0) return 86;
+    if (completedSessions.length === 0) return 0;
     let totalPresent = 0;
     let totalExpected = 0;
     completedSessions.forEach(s => {
@@ -135,7 +170,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
       const div = deptDivisions.find(d => d.id === s.divisionId);
       totalExpected += (div?.studentCount || div?.enrolledCount || 45);
     });
-    if (totalExpected === 0) return 86;
+    if (totalExpected === 0) return 0;
     return Math.min(100, Math.round((totalPresent / totalExpected) * 100));
   }, [deptSessions, deptDivisions]);
 
@@ -182,7 +217,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
     setDivYear('Third Year');
     setDivName('Division A');
     setDivRoom('Room 301');
-    setDivClassTeacherId(deptFaculty[0]?.uid || '');
+    setDivClassTeacherId('');
     setDivError(null);
     setIsDivisionModalOpen(true);
   };
@@ -204,9 +239,12 @@ export const DepartmentAdminDashboard: React.FC = () => {
 
     try {
       const classTeacher = deptFaculty.find(f => f.uid === divClassTeacherId);
-      const yrShort = divYear === 'First Year' ? 'FE' : divYear === 'Second Year' ? 'SE' : divYear === 'Third Year' ? 'TE' : 'BE';
-      const divLetter = divName.replace(/Division\s*/i, '').trim() || 'A';
-      const divCode = `${activeDept.code}-${yrShort}-${divLetter.toUpperCase()}`;
+      const divCode = buildDivisionJoinCode({
+        organizationCode: deptOrgCode,
+        departmentCode: activeDept.code,
+        yearOfStudy: divYear,
+        divisionName: divName
+      });
 
       if (editingDivisionId) {
         await updateDivision(editingDivisionId, {
@@ -227,7 +265,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
           departmentCode: activeDept.code,
           departmentName: activeDept.name,
           organizationId: currentOrg?.id || currentUser?.organizationId || 'org_apex_tech',
-          organizationCode: currentOrg?.code || currentUser?.organizationCode || 'APEX101',
+          organizationCode: deptOrgCode,
           academicYear: currentOrg?.currentAcademicYear || '2026–27',
           roomNumber: divRoom,
           classTeacherId: classTeacher?.uid,
@@ -608,6 +646,81 @@ export const DepartmentAdminDashboard: React.FC = () => {
       {/* TAB 1: OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {seedMessage && (
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>{seedMessage}</span>
+              </div>
+              <button type="button" onClick={() => setSeedMessage(null)} className="underline text-[11px]">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Demo Dataset Loader for Testing Faculty, Students, Subjects & CP-SAT */}
+          <div className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                <Sparkles className="h-3.5 w-3.5 text-amber-700" />
+                <span>Quick Populate Sample Academic Dataset ({currentOrg?.code || currentUser?.organizationCode || 'TAE27'} &bull; {activeDept.name})</span>
+              </div>
+              <p className="text-[11px] text-amber-900">
+                Load sample Computer Engineering divisions (SE-A, TE-A, BE-A), 5 faculty, 9 subjects assigned to faculty, 18 students, attendance history, and rooms/labs for testing GFM &amp; Intelligent Timetable.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={seedingDemo}
+              onClick={async () => {
+                setSeedingDemo(true);
+                try {
+                  const res = await seedDepartmentDemoData(activeDept.id);
+                  setSeedMessage(res.message);
+                } finally {
+                  setSeedingDemo(false);
+                }
+              }}
+              className="px-3.5 py-2 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold shrink-0 self-start sm:self-center disabled:opacity-50"
+            >
+              {seedingDemo ? 'Loading Demo Data...' : 'Load Comp Engg Demo Data'}
+            </button>
+          </div>
+
+          {/* Faculty Join Invite Bar */}
+          <div className="p-4 rounded-xl bg-teal-50/70 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-navy-900">
+                <Key className="h-3.5 w-3.5 text-primary" />
+                <span>Faculty Invite Code for {activeDept.name}</span>
+              </div>
+              <p className="text-[11px] text-navy-600">
+                Share this code with teaching staff so their accounts open in the Faculty dashboard under your department. Student Class Codes are generated below as you create divisions.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="px-2.5 py-1.5 rounded-md bg-white border border-teal-300 font-mono text-xs font-bold text-primary">
+                {facultyJoinCode}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyInvite(facultyJoinCode)}
+                className="px-2.5 py-1.5 rounded-md bg-white hover:bg-warm-100 border border-warm-300 text-navy-800 text-xs font-semibold flex items-center gap-1"
+              >
+                {copiedInviteKey === facultyJoinCode ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedInviteKey === facultyJoinCode ? 'Copied' : 'Code'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopyInvite(`${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}`)}
+                className="px-2.5 py-1.5 rounded-md bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold flex items-center gap-1"
+              >
+                {copiedInviteKey === `${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Link2 className="h-3.5 w-3.5" />}
+                <span>Invite Link</span>
+              </button>
+            </div>
+          </div>
+
           {/* Quick Action Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <button
@@ -819,10 +932,34 @@ export const DepartmentAdminDashboard: React.FC = () => {
           </div>
 
           {/* Divisions Grid */}
+          {deptDivisions.length === 0 ? (
+            <div className="p-8 rounded-xl bg-surface border border-dashed border-warm-300 text-center space-y-2">
+              <GraduationCap className="h-8 w-8 text-navy-400 mx-auto" />
+              <h4 className="text-sm font-bold text-navy-900">No Class Divisions Created Yet</h4>
+              <p className="text-xs text-navy-600 max-w-md mx-auto">
+                Create your department&apos;s first class division (e.g. Second Year &bull; Division A) to generate a Student Class Code for student enrollment.
+              </p>
+              <button
+                type="button"
+                onClick={handleOpenNewDivision}
+                className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold"
+              >
+                <Plus className="h-3.5 w-3.5 text-primary" />
+                <span>Create First Division &amp; Student Code</span>
+              </button>
+            </div>
+          ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
             {deptDivisions.map(div => {
               const divAllocations = deptAllocations.filter(a => a.divisionId === div.id);
               const divStudents = deptStudents.filter(s => s.divisionId === div.id || s.divisionName === div.name);
+              const studentClassCode = div.divisionCode || buildDivisionJoinCode({
+                organizationCode: deptOrgCode,
+                departmentCode: activeDept.code,
+                yearOfStudy: div.yearOfStudy,
+                divisionName: div.name
+              });
+              const studentInviteLink = `${window.location.origin}/login?join=${encodeURIComponent(studentClassCode)}`;
 
               return (
                 <div key={div.id} className="p-4 rounded-xl bg-surface border border-warm-300 shadow-subtle space-y-3">
@@ -832,9 +969,27 @@ export const DepartmentAdminDashboard: React.FC = () => {
                         {div.yearOfStudy}
                       </span>
                       <h4 className="text-base font-bold text-navy-900">{div.name}</h4>
-                      <span className="text-xs font-mono text-navy-500 bg-warm-100 px-2 py-0.5 rounded border border-warm-200">
-                        {div.divisionCode}
-                      </span>
+                      <div className="flex items-center gap-1.5 mt-1">
+                        <span className="text-[11px] font-mono font-bold text-navy-800 bg-warm-100 px-2 py-0.5 rounded border border-warm-200">
+                          {studentClassCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyInvite(studentClassCode)}
+                          className="p-1 rounded bg-warm-50 border border-warm-300 hover:bg-warm-200 text-navy-700"
+                          title="Copy Student Class Code"
+                        >
+                          {copiedInviteKey === studentClassCode ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyInvite(studentInviteLink)}
+                          className="p-1 rounded bg-teal-50 border border-teal-200 hover:bg-teal-100 text-teal-800"
+                          title="Copy Student Class Join Link"
+                        >
+                          {copiedInviteKey === studentInviteLink ? <Check className="h-3 w-3 text-emerald-600" /> : <Link2 className="h-3 w-3" />}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-1">
@@ -858,9 +1013,19 @@ export const DepartmentAdminDashboard: React.FC = () => {
                   </div>
 
                   <div className="space-y-1.5 text-xs text-navy-700 pt-2 border-t border-warm-200">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-navy-500">Class Teacher:</span>
-                      <strong className="text-navy-900">{div.classTeacherName || 'Not Assigned'}</strong>
+                      {div.classTeacherName ? (
+                        <strong className="text-navy-900">{div.classTeacherName}</strong>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleEditDivision(div)}
+                          className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded hover:bg-amber-100"
+                        >
+                          + Assign Joined Faculty
+                        </button>
+                      )}
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="text-navy-500">Classroom:</span>
@@ -901,6 +1066,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
               );
             })}
           </div>
+          )}
         </div>
       )}
 
@@ -1050,7 +1216,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
               className="px-3.5 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-subtle self-start sm:self-auto"
             >
               <Calendar className="h-4 w-4 text-primary" />
-              <span>Open Timetable Scheduler</span>
+              <span>Open Intelligent Timetable Hub</span>
             </NavLink>
           </div>
 
@@ -1142,18 +1308,33 @@ export const DepartmentAdminDashboard: React.FC = () => {
       {/* TAB 5: FACULTY */}
       {activeTab === 'faculty' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between p-4 rounded-xl bg-surface border border-warm-300 shadow-subtle">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-surface border border-warm-300 shadow-subtle">
             <div>
               <h3 className="text-sm font-bold text-navy-900">
-                Department Faculty Directory
+                Department Faculty Directory ({deptFaculty.length})
               </h3>
               <p className="text-xs text-navy-500 mt-0.5">
-                All professors and instructors working under the {activeDept.name} Department.
+                All professors and instructors working under {activeDept.name}. Share Faculty Invite Code <strong className="font-mono text-primary">{facultyJoinCode}</strong> to add more instructors.
               </p>
             </div>
-            <span className="text-xs font-mono font-bold text-primary">
-              {deptFaculty.length} Instructors
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleCopyInvite(facultyJoinCode)}
+                className="px-2.5 py-1.5 rounded-lg bg-warm-100 hover:bg-warm-200 border border-warm-300 text-navy-800 text-xs font-semibold flex items-center gap-1"
+              >
+                {copiedInviteKey === facultyJoinCode ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>Copy {facultyJoinCode}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopyInvite(`${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}`)}
+                className="px-2.5 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 text-xs font-semibold flex items-center gap-1"
+              >
+                {copiedInviteKey === `${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}` ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Link2 className="h-3.5 w-3.5" />}
+                <span>Faculty Invite Link</span>
+              </button>
+            </div>
           </div>
 
           <div className="bg-surface rounded-xl border border-warm-300 shadow-subtle overflow-x-auto touch-scroll">
@@ -1327,7 +1508,7 @@ export const DepartmentAdminDashboard: React.FC = () => {
                   <option value="First Year">First Year (FE)</option>
                   <option value="Second Year">Second Year (SE)</option>
                   <option value="Third Year">Third Year (TE)</option>
-                  <option value="Final Year">Final Year (BE)</option>
+                  <option value="Fourth Year">Fourth Year (BE)</option>
                 </select>
               </div>
 
@@ -1360,20 +1541,25 @@ export const DepartmentAdminDashboard: React.FC = () => {
 
               <div>
                 <label className="text-xs font-semibold text-navy-700 block mb-1">
-                  Class Teacher (from {activeDept.code} Faculty)
+                  Class Teacher (from Joined {activeDept.code} Faculty)
                 </label>
                 <select
                   value={divClassTeacherId}
                   onChange={e => setDivClassTeacherId(e.target.value)}
                   className="w-full px-3 py-2 border border-warm-300 rounded-lg text-xs bg-white text-navy-900 focus:outline-none focus:border-primary"
                 >
-                  <option value="">-- None (Assign Later) --</option>
+                  <option value="">-- Not Assigned Yet (Assign Later Once Faculty Joins) --</option>
                   {deptFaculty.map(f => (
                     <option key={f.uid} value={f.uid}>
-                      👨‍🏫 {f.fullName} ({f.facultyId || 'Faculty'})
+                      {f.fullName} ({f.facultyId || 'Faculty'}{f.isHOD ? ' · HOD' : ''})
                     </option>
                   ))}
                 </select>
+                <p className="text-[11px] text-navy-500 mt-1">
+                  {deptFaculty.filter(f => f.role === 'teacher').length === 0
+                    ? `Only joined faculty appear here. Share Faculty Invite Code "${facultyJoinCode}" so teachers can join ${activeDept.name} and be assigned as Class Teacher.`
+                    : 'Assigning a faculty member grants them Class Teacher authority to add, remove, and update student records in this division.'}
+                </p>
               </div>
 
               <div className="pt-3 border-t border-warm-200 flex items-center justify-end gap-2">

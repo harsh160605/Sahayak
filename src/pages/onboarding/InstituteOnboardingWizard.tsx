@@ -18,23 +18,16 @@ import {
   Key, 
   AlertCircle,
   Mail,
-  UserCheck
+  UserCheck,
+  Link2
 } from 'lucide-react';
-import { YearOfStudy } from '../../types';
+import { buildDepartmentJoinCodes } from '../../lib/joinCodes';
 
 interface DeptDraft {
   name: string;
   code: string;
   hodName?: string;
   hodEmail?: string;
-}
-
-interface DivDraft {
-  departmentCode: string;
-  yearOfStudy: YearOfStudy;
-  name: string;
-  classTeacherName?: string;
-  roomNumber?: string;
 }
 
 const DEFAULT_ENGINEERING_DEPTS: DeptDraft[] = [
@@ -66,7 +59,7 @@ export const InstituteOnboardingWizard: React.FC = () => {
   const [adminName, setAdminName] = useState(currentUser?.fullName || 'Dr. Abhijeet Auti');
   const [adminEmail, setAdminEmail] = useState(currentUser?.email || 'principal.tcoer@college.edu');
   const [adminPass, setAdminPass] = useState('Password@123');
-  const [adminDirectorId, setAdminDirectorId] = useState('DIR-01');
+  const [adminDirectorId, setAdminDirectorId] = useState('');
 
   // STEP 2: Departments & HOD Allocation
   const [departments, setDepartments] = useState<DeptDraft[]>(DEFAULT_ENGINEERING_DEPTS);
@@ -143,7 +136,8 @@ export const InstituteOnboardingWizard: React.FC = () => {
         adminPass,
         adminName.trim(),
         departments[0]?.name || 'Engineering',
-        adminDirectorId
+        adminDirectorId,
+        departments.map(d => d.name)
       );
 
       if (!res.success && res.error && !res.error.includes('already registered')) {
@@ -152,18 +146,8 @@ export const InstituteOnboardingWizard: React.FC = () => {
         return;
       }
 
-      // 2. Automatically generate clean division shells (SE-A, TE-A, BE-A) for each department
-      // with NO dummy teachers or students. HOD assigns teachers when faculty actually join!
-      const standardDivisions: DivDraft[] = [];
-      departments.forEach(dept => {
-        standardDivisions.push(
-          { departmentCode: dept.code, yearOfStudy: 'Second Year', name: 'Division A', roomNumber: 'Hall 201' },
-          { departmentCode: dept.code, yearOfStudy: 'Third Year', name: 'Division A', roomNumber: 'Hall 301' },
-          { departmentCode: dept.code, yearOfStudy: 'Fourth Year', name: 'Division A', roomNumber: 'Hall 401' }
-        );
-      });
-
-      // 3. Batch persist clean academic hierarchy
+      // 2. Batch persist clean academic hierarchy with NO pre-generated student divisions
+      // (HODs and Faculty create divisions and student class codes later inside the portal)
       await completeInstituteOnboarding({
         institute: {
           name: instName.trim(),
@@ -176,7 +160,7 @@ export const InstituteOnboardingWizard: React.FC = () => {
           currentAcademicYear: academicYear
         },
         departments,
-        divisions: standardDivisions,
+        divisions: [],
         faculty: [],
         students: []
       });
@@ -391,13 +375,13 @@ export const InstituteOnboardingWizard: React.FC = () => {
 
                   <div>
                     <label className="block text-[11px] font-semibold text-navy-700 mb-1">
-                      Institutional ID / Employee Code
+                      Institutional ID (Auto-Generated if left blank)
                     </label>
                     <input
                       type="text"
                       value={adminDirectorId}
                       onChange={e => setAdminDirectorId(e.target.value)}
-                      placeholder="DIR-01"
+                      placeholder={`${(instCode || 'ORG').toUpperCase()}-ADM-001`}
                       className="w-full px-3 py-2 border border-warm-300 rounded-lg text-xs font-mono bg-white text-navy-900 focus:outline-none focus:border-primary shadow-subtle"
                     />
                   </div>
@@ -501,7 +485,7 @@ export const InstituteOnboardingWizard: React.FC = () => {
                         <h4 className="text-xs font-bold text-navy-900">{dept.name}</h4>
                       </div>
                       <span className="text-[10px] text-navy-400 font-mono block">
-                        Dept Key: {instCode || 'ORG'}-{dept.code}
+                        HOD: {instCode || 'ORG'}-{dept.code}-HOD · FAC: {instCode || 'ORG'}-{dept.code}-FAC
                       </span>
                     </div>
 
@@ -551,18 +535,19 @@ export const InstituteOnboardingWizard: React.FC = () => {
                 <span className="text-[10px] font-mono text-primary uppercase font-bold tracking-wider">STAGE 3: ACCESS KEYS &amp; LAUNCH</span>
                 <h2 className="text-lg font-bold text-navy-900 flex items-center gap-2">
                   <Key className="h-5 w-5 text-primary" />
-                  Department Access Keys Ready
+                  HOD & Faculty Access Keys Ready
                 </h2>
                 <p className="text-xs text-navy-600 mt-0.5">
-                  Share these Department Join Keys with your HODs and faculty. When teachers register with these codes, they appear on the Department Academic Desk for class teacher and subject assignments.
+                  Each department gets two distinct codes: share the <strong>HOD Code</strong> with the Head of Department (grants HOD Console authority) and the <strong>Faculty Code</strong> with teaching staff. Student class codes will be created later by HODs and faculty.
                 </p>
               </div>
 
               {/* Department Keys Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {departments.map((dept) => {
-                  const deptKey = `${instCode.trim().toUpperCase()}-${dept.code}`;
-                  const isCopied = copiedKey === deptKey;
+                  const { hodJoinCode, facultyJoinCode } = buildDepartmentJoinCodes(instCode, dept.code);
+                  const hodLink = `${window.location.origin}/login?join=${encodeURIComponent(hodJoinCode)}`;
+                  const facLink = `${window.location.origin}/login?join=${encodeURIComponent(facultyJoinCode)}`;
 
                   return (
                     <div key={dept.code} className="p-3.5 rounded-xl border border-warm-300 bg-warm-50/50 space-y-2.5">
@@ -576,19 +561,58 @@ export const InstituteOnboardingWizard: React.FC = () => {
                         </span>
                       </div>
 
-                      <div className="p-2 rounded-lg bg-surface border border-warm-300 flex items-center justify-between">
-                        <div>
-                          <span className="text-[10px] text-navy-400 font-mono block">Department Join Code</span>
-                          <span className="font-mono text-xs font-bold text-primary">{deptKey}</span>
+                      {/* HOD Access Code */}
+                      <div className="p-2 rounded-lg bg-amber-50/60 border border-amber-200 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-amber-800 font-bold uppercase tracking-wider block">HOD Access Code</span>
+                          <span className="font-mono text-xs font-bold text-navy-900 break-all">{hodJoinCode}</span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyKey(deptKey)}
-                          className="px-2.5 py-1 rounded bg-warm-100 hover:bg-warm-200 text-navy-700 text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                        >
-                          {isCopied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>{isCopied ? 'Copied' : 'Copy'}</span>
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyKey(hodJoinCode)}
+                            className="px-2 py-1 rounded bg-white hover:bg-amber-100 border border-amber-200 text-navy-800 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                          >
+                            {copiedKey === hodJoinCode ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                            <span>{copiedKey === hodJoinCode ? 'Copied' : 'Code'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyKey(hodLink)}
+                            className="px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-950 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                            title="Copy direct HOD registration link"
+                          >
+                            {copiedKey === hodLink ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Link2 className="h-3.5 w-3.5" />}
+                            <span>Link</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Faculty Access Code */}
+                      <div className="p-2 rounded-lg bg-surface border border-warm-300 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-navy-500 font-bold uppercase tracking-wider block">Faculty Join Code</span>
+                          <span className="font-mono text-xs font-bold text-primary break-all">{facultyJoinCode}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyKey(facultyJoinCode)}
+                            className="px-2 py-1 rounded bg-warm-100 hover:bg-warm-200 text-navy-700 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                          >
+                            {copiedKey === facultyJoinCode ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                            <span>{copiedKey === facultyJoinCode ? 'Copied' : 'Code'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyKey(facLink)}
+                            className="px-2 py-1 rounded bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                            title="Copy direct Faculty registration link"
+                          >
+                            {copiedKey === facLink ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Link2 className="h-3.5 w-3.5" />}
+                            <span>Link</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -601,9 +625,9 @@ export const InstituteOnboardingWizard: React.FC = () => {
                 <div className="space-y-1">
                   <p className="font-bold">Next Steps After Portal Initialization:</p>
                   <ul className="list-disc list-inside space-y-0.5 text-[11px] text-teal-900">
-                    <li>Send the Department Code to your HODs and faculty to register.</li>
-                    <li>As faculty join, HODs assign Class Teachers to divisions from the Department Console.</li>
-                    <li>Class Teachers will then share division codes (e.g. <code>COMP-TE-A</code>) with their students.</li>
+                    <li>Send the <strong>HOD Access Code</strong> to each Head of Department so their account opens the Department HOD Console.</li>
+                    <li>Send the <strong>Faculty Join Code</strong> to teachers so they join directly under the right department.</li>
+                    <li>Once inside, HODs and Faculty create class divisions and share generated <strong>Student Class Codes</strong> with students.</li>
                   </ul>
                 </div>
               </div>

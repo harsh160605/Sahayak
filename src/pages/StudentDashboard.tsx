@@ -13,7 +13,8 @@ import {
   ChevronLeft,
   ShieldCheck,
   AlertTriangle,
-  Radio
+  Radio,
+  FileText
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
@@ -255,6 +256,14 @@ export const StudentDashboard: React.FC = () => {
           >
             <Calendar className="h-4 w-4 text-navy-500" aria-hidden="true" />
             <span className="hidden sm:inline">Timetable</span>
+          </Link>
+          <Link
+            to="/student/leave-od"
+            className="px-3.5 py-2.5 min-h-[44px] rounded-lg border border-warm-300 bg-surface hover:bg-warm-100 text-navy-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5"
+            title="Submit Leave / OD & View GFM Mentor"
+          >
+            <FileText className="h-4 w-4 text-primary" aria-hidden="true" />
+            <span className="hidden sm:inline">Leave / OD</span>
           </Link>
         </div>
       </div>

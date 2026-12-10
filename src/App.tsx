@@ -17,11 +17,14 @@ import { AttendanceHistory } from './pages/teacher/AttendanceHistory';
 import { AttendanceReports } from './pages/teacher/AttendanceReports';
 import { JoinCourse } from './pages/student/JoinCourse';
 import { Profile } from './pages/Profile';
-import { TimetableSchedule } from './pages/TimetableSchedule';
+import { IntelligentTimetableModule } from './pages/timetable/IntelligentTimetableModule';
 import { InstituteDirectory } from './pages/InstituteDirectory';
 import { AdminDashboard } from './pages/admin/AdminDashboard';
 import { DepartmentAdminDashboard } from './pages/admin/DepartmentAdminDashboard';
 import { InstituteOnboardingWizard } from './pages/onboarding/InstituteOnboardingWizard';
+import { HomePage } from './pages/HomePage';
+import { GfmMentorHub } from './pages/teacher/GfmMentorHub';
+import { StudentLeaveOd } from './pages/student/StudentLeaveOd';
 import { UserRole } from './types';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode; allowedRole?: UserRole }> = ({ 
@@ -67,13 +70,17 @@ export const App: React.FC = () => {
       <DataProvider>
         <BrowserRouter>
           <Routes>
+            {/* Public Product Homepage (Standalone layout) */}
+            <Route path="/" element={<HomePage />} />
+            <Route path="/home" element={<HomePage />} />
+            <Route path="/landing" element={<HomePage />} />
             <Route path="/login" element={<Login />} />
             <Route path="/onboarding" element={<InstituteOnboardingWizard />} />
 
             {/* Main Application Shell */}
             <Route element={<Layout />}>
-              {/* Default Dynamic Redirect */}
-              <Route path="/" element={<DefaultRedirect />} />
+              {/* Default Dynamic Redirect to Role Console */}
+              <Route path="/app" element={<DefaultRedirect />} />
 
               {/* Admin Routes (Principal) */}
               <Route path="/admin" element={
@@ -109,7 +116,7 @@ export const App: React.FC = () => {
               } />
               <Route path="/teacher/timetable" element={
                 <ProtectedRoute allowedRole="teacher">
-                  <TimetableSchedule />
+                  <IntelligentTimetableModule />
                 </ProtectedRoute>
               } />
               <Route path="/teacher/students" element={
@@ -142,6 +149,11 @@ export const App: React.FC = () => {
                   <TeacherEnrollmentRequests />
                 </ProtectedRoute>
               } />
+              <Route path="/teacher/gfm" element={
+                <ProtectedRoute allowedRole="teacher">
+                  <GfmMentorHub />
+                </ProtectedRoute>
+              } />
 
               {/* Student Routes */}
               <Route path="/student" element={
@@ -151,7 +163,7 @@ export const App: React.FC = () => {
               } />
               <Route path="/student/timetable" element={
                 <ProtectedRoute allowedRole="student">
-                  <TimetableSchedule />
+                  <IntelligentTimetableModule />
                 </ProtectedRoute>
               } />
               <Route path="/student/courses" element={
@@ -172,6 +184,11 @@ export const App: React.FC = () => {
               <Route path="/student/history" element={
                 <ProtectedRoute allowedRole="student">
                   <AttendanceHistory />
+                </ProtectedRoute>
+              } />
+              <Route path="/student/leave-od" element={
+                <ProtectedRoute allowedRole="student">
+                  <StudentLeaveOd />
                 </ProtectedRoute>
               } />
 

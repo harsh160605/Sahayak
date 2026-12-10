@@ -15,6 +15,8 @@ export interface Department {
   organizationCode?: string;
   name: string; // e.g. "Computer Engineering"
   code: string; // e.g. "COMP"
+  hodJoinCode?: string; // e.g. "TCOER25-COMP-HOD" (grants HOD authority)
+  facultyJoinCode?: string; // e.g. "TCOER25-COMP-FAC" (grants Faculty authority)
   hodId?: string; // Faculty UID
   hodName?: string;
   hodEmail?: string;
@@ -99,6 +101,9 @@ export interface UserProfile {
   rollNo?: string; // e.g. "42" or "22CS042"
   isHOD?: boolean;
   isClassTeacher?: boolean;
+  gfmTeacherId?: string; // Assigned Guardian Faculty Mentor UID
+  gfmTeacherName?: string; // Assigned Guardian Faculty Mentor Name
+  gfmAssignedAt?: string; // ISO timestamp when claimed into mentor batch
   phone?: string;
   semester?: string;
   academicYear?: string;
@@ -318,3 +323,152 @@ export interface TimetableSlot {
   status?: 'draft' | 'published';
   notes?: string;
 }
+
+// ============================================================================
+// GFM (Guardian Faculty Member / Mentor) & Agentic AI Module Types
+// ============================================================================
+
+export type LeaveOdCategory = 'medical' | 'hackathon_od' | 'placement_od' | 'nss_ncc_sports' | 'family_emergency' | 'other';
+
+export interface LeaveOdRequest {
+  id: string;
+  organizationId?: string;
+  organizationCode?: string;
+  studentUid: string;
+  studentName: string;
+  studentRollNo: string;
+  studentEmail: string;
+  department?: string;
+  departmentId?: string;
+  divisionId?: string;
+  divisionName?: string;
+  category: LeaveOdCategory;
+  fromDate: string; // YYYY-MM-DD
+  toDate: string;   // YYYY-MM-DD
+  reason: string;
+  proofSummary?: string;
+  affectedSlotIds?: string[];
+  affectedLectureCount?: number;
+  credibilityScore?: number; // 0-100 computed by agent
+  credibilityNotes?: string[];
+  status: 'pending' | 'approved' | 'rejected';
+  requestedAt: string;
+  reviewedByTeacherId?: string;
+  reviewedByTeacherName?: string;
+  reviewedAt?: string;
+  reviewerNotes?: string;
+}
+
+export type CounselingIssueCategory =
+  | 'attendance_drop'
+  | 'medical'
+  | 'academic'
+  | 'device_anomaly'
+  | 'personal'
+  | 'placement_od'
+  | 'other';
+
+export interface GfmCounselingLog {
+  id: string;
+  organizationId?: string;
+  organizationCode?: string;
+  gfmTeacherId: string;
+  gfmTeacherName: string;
+  studentUid: string;
+  studentName: string;
+  studentRollNo: string;
+  divisionId?: string;
+  divisionName?: string;
+  sessionDate: string; // YYYY-MM-DD
+  startTime?: string;  // HH:MM
+  endTime?: string;    // HH:MM
+  issueCategory: CounselingIssueCategory;
+  summaryNotes: string;
+  actionAgreed: string;
+  followUpDate?: string; // YYYY-MM-DD
+  status: 'scheduled' | 'completed' | 'cancelled';
+  createdByAgent?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type AgentActionType =
+  | 'parent_notice'
+  | 'counseling_invite'
+  | 'od_leave_approval'
+  | 'hod_escalation'
+  | 'device_risk_flag'
+  | 'onboarding_nudge';
+
+export type AgentActionStatus = 'pending_approval' | 'approved' | 'executed' | 'dismissed';
+
+export type AgentSeverity = 'critical' | 'warning' | 'info';
+
+export interface AgentActionDraftPayload {
+  subject?: string;
+  messageBody?: string;
+  recipientEmail?: string;
+  recipientLabel?: string; // e.g. "Parent / Guardian of Aarav Patel"
+  suggestedDate?: string;  // YYYY-MM-DD
+  suggestedStartTime?: string; // HH:MM
+  suggestedEndTime?: string;   // HH:MM
+  leaveRequestId?: string;
+  deviceRequestId?: string;
+  issueCategory?: CounselingIssueCategory;
+  metricsSnapshot?: {
+    currentPercentage?: number;
+    maxAchievablePercentage?: number;
+    lecturesNeededFor75?: number;
+    velocityDropPct?: number;
+    riskScore?: number;
+  };
+}
+
+export interface AgentActionItem {
+  id: string;
+  organizationId?: string;
+  organizationCode?: string;
+  gfmTeacherId: string;
+  divisionId?: string;
+  divisionName?: string;
+  actionType: AgentActionType;
+  severity: AgentSeverity;
+  title: string;
+  rationale: string; // Transparent reasoning shown to GFM
+  targetStudentUid: string;
+  targetStudentName: string;
+  targetStudentRollNo: string;
+  draftPayload: AgentActionDraftPayload;
+  status: AgentActionStatus;
+  executionResult?: string;
+  createdAt: string;
+  reviewedAt?: string;
+  reviewedByTeacherId?: string;
+  reviewedByTeacherName?: string;
+}
+
+export type OutreachDeliveryChannel = 'webhook' | 'emailjs' | 'mail_client';
+export type OutreachDeliveryStatus = 'sent' | 'queued_for_client' | 'failed_fallback';
+
+export interface GfmOutreachDispatch {
+  id: string;
+  organizationId?: string;
+  organizationCode?: string;
+  actionId?: string;
+  actionType: AgentActionType;
+  targetStudentUid: string;
+  targetStudentName: string;
+  targetStudentRollNo: string;
+  recipientLabel: string;
+  recipientEmail?: string;
+  subject: string;
+  messageBody: string;
+  channel: OutreachDeliveryChannel;
+  deliveryStatus: OutreachDeliveryStatus;
+  deliveryNote?: string;
+  sentByTeacherId: string;
+  sentByTeacherName: string;
+  sentAt: string;
+}
+
+

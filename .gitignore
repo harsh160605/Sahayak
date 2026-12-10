@@ -32,3 +32,8 @@ dist-ssr
 .env.production
 
 *.tsbuildinfo
+.mongodb-data/
+server/node_modules/
+server/.test-mongo-data/
+**/__pycache__/
+.pytest_cache/
